@@ -1,0 +1,98 @@
+name: Build Windows installer
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python packages
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Work out the version
+        id: version
+        run: |
+          $v = python -c "import peekaboo; print(peekaboo.__version__)"
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$v") {
+            throw "Tag $env:GITHUB_REF_NAME doesn't match version $v in src/peekaboo/__init__.py"
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Build peekaboo.exe and peekaboo-mcp.exe
+        run: |
+          python packaging/make_icon.py
+          $common = @("--noconfirm", "--clean", "--icon", "packaging/peekaboo.ico", "--paths", "src")
+          python -m PyInstaller @common --windowed --name peekaboo `
+            --hidden-import pystray._win32 `
+            --hidden-import pynput.keyboard._win32 `
+            --hidden-import pynput.mouse._win32 `
+            packaging/peekaboo_tray.py
+          if ($LASTEXITCODE) { throw "PyInstaller failed (tray)" }
+          python -m PyInstaller @common --console --name peekaboo-mcp `
+            --hidden-import anyio._backends._asyncio `
+            packaging/peekaboo_mcp.py
+          if ($LASTEXITCODE) { throw "PyInstaller failed (plug-in)" }
+
+      - name: Test the plug-in like Claude would
+        run: python ci/smoke_mcp.py dist/peekaboo-mcp/peekaboo-mcp.exe
+
+      - name: Test the tray app starts
+        run: python ci/smoke_tray.py dist/peekaboo/peekaboo.exe
+
+      - name: Build the installer
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=${{ steps.version.outputs.version }}" installer/peekaboo.iss
+          if ($LASTEXITCODE) { throw "Inno Setup failed" }
+
+      - name: Test install and uninstall
+        run: |
+          $dir = "C:\pbtest"
+          Start-Process -Wait -FilePath installer/Output/peekaboo-setup.exe `
+            -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$dir", "/LOG=install.log"
+          python ci/check_install.py installed $dir
+          if ($LASTEXITCODE) { Get-Content install.log; throw "install check failed" }
+          Start-Process -Wait -FilePath "$dir\unins000.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
+          Start-Sleep -Seconds 3
+          python ci/check_install.py removed $dir
+          if ($LASTEXITCODE) { throw "uninstall check failed" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peekaboo-setup-${{ steps.version.outputs.version }}
+          path: installer/Output/peekaboo-setup.exe
+
+      - name: Publish on the Releases page
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME installer/Output/peekaboo-setup.exe `
+            --title "peekaboo $env:GITHUB_REF_NAME" `
+            --notes "Download peekaboo-setup.exe below and run it. Install steps are in the README."

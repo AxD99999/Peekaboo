@@ -1,0 +1,68 @@
+# peekaboo
+
+peekaboo lets Claude look at your Windows screen when you ask. Ask something like
+"does this sentence read OK?" in the Claude desktop app or Claude Code, and Claude takes
+a screenshot by itself and answers.
+
+- It only looks when Claude decides your question needs it. It never watches all the time.
+- It sees every monitor, one picture each.
+- **Pause anytime** with **Ctrl + Alt + P**, or by clicking the eye icon by the clock.
+- **Hidden apps:** pick apps whose windows get blacked out before Claude sees anything.
+- Free: it works on your normal Claude plan, with no API key.
+
+
+## Install
+
+1. On this repo's GitHub page, click **Releases** on the right, open the newest one, and
+   download **peekaboo-setup.exe**.
+2. Run it. Windows may show a blue "Windows protected your PC" box, because the installer
+   isn't signed. Click **More info**, then **Run anyway**.
+3. Click through the installer. It connects peekaboo to the Claude desktop app and to
+   Claude Code (if you have it), and starts the eye icon by the clock.
+4. **Fully quit the Claude desktop app** (right-click the Claude icon by the clock, then
+   **Quit**) and open it again. Closing the window isn't enough.
+
+## Try it
+
+1. In the Claude desktop app, start a new chat and ask: "What's on my screen right now?"
+2. The first time, Claude asks for permission to use **Look at screen**. Allow it
+   (pick the "always" option if you don't want to be asked each time).
+3. Now try something where you don't mention the screen, like typing a sentence in
+   Notepad and asking "does this sentence read OK?"
+4. The eye icon blinks orange each time Claude looks.
+5. Press **Ctrl + Alt + P**. The icon turns grey and Claude can't see your screen.
+   Press it again to turn sharing back on.
+
+In Claude Code, peekaboo shows up as the `peekaboo` tool once you start a new session.
+
+## The eye icon's menu
+
+Right-click the eye icon by the clock (it may be under the little ^ arrow):
+
+- **Pause / Resume screen sharing** (a left click does the same)
+- **Change shortcut…**: press a new key combination and click Save
+- **Hidden apps…**: choose apps to black out
+- **Connect to Claude again**: if Claude stops seeing peekaboo, click this, then fully quit
+  and reopen Claude
+- **Open peekaboo folder**: settings and a log file for troubleshooting
+- **Quit peekaboo**: while it's closed, Claude can't see your screen at all
+
+## Good to know
+
+- If the eye icon isn't running, Claude can't take screenshots. That's on purpose.
+- Some apps from the Microsoft Store (like Photos) all run under one name,
+  `applicationframehost.exe`, so hiding one of them hides all of them.
+- Uninstall from **Settings > Apps > Installed apps > peekaboo**. That also disconnects it
+  from Claude.
+
+## For developers
+
+```
+pip install -e ".[dev]"
+python -m pytest
+python -m peekaboo              # tray app
+python -m peekaboo.mcp_server   # the plug-in, talks over stdin/stdout
+```
+
+GitHub Actions (`.github/workflows/build.yml`) tests everything on Windows, builds the
+installer on every push, and publishes it on the Releases page when a `v*` tag is pushed.

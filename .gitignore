@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+installer/Output/
+packaging/peekaboo.ico
+.venv/
+venv/
+*.spec
