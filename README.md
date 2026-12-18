@@ -65,4 +65,5 @@ python -m peekaboo.mcp_server   # the plug-in, talks over stdin/stdout
 ```
 
 GitHub Actions (`.github/workflows/build.yml`) tests everything on Windows, builds the
-installer on every push, and publishes it on the Releases page when a `v*` tag is pushed.
+installer on every push. To publish one, create a release named after the version
+(for example `v0.1.0`) on GitHub; the workflow attaches `peekaboo-setup.exe` to it.

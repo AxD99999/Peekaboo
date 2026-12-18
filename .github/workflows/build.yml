@@ -3,8 +3,9 @@ name: Build Windows installer
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -88,11 +89,8 @@ jobs:
           name: peekaboo-setup-${{ steps.version.outputs.version }}
           path: installer/Output/peekaboo-setup.exe
 
-      - name: Publish on the Releases page
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Attach the installer to the release
+        if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create $env:GITHUB_REF_NAME installer/Output/peekaboo-setup.exe `
-            --title "peekaboo $env:GITHUB_REF_NAME" `
-            --notes "Download peekaboo-setup.exe below and run it. Install steps are in the README."
+        run: gh release upload $env:GITHUB_REF_NAME installer/Output/peekaboo-setup.exe --clobber
