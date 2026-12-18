@@ -32,7 +32,7 @@ from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import mcp_server, remote_guard
 from . import settings as st
@@ -276,6 +276,10 @@ class RemoteServer:
         if self.public_url:
             allowed.add((urlsplit(self.public_url).hostname or "").lower())
         app.add_middleware(HostGuard, allowed_hosts=frozenset(allowed))
+        # Outermost: read each request body in full before answering, so a quick refusal
+        # (401, 400) never closes the socket with unread data, which Windows turns into a
+        # connection reset instead of delivering the answer.
+        app.add_middleware(BodyBuffer)
         return app
 
     def _make_tool(self) -> Callable[..., Any]:
@@ -316,6 +320,45 @@ class RemoteServer:
                 except Exception as exc:
                     st.log(f"remote: look hook failed: {exc!r}")
         return result
+
+
+class BodyBuffer:
+    """ASGI middleware: read the whole request body first (at most MAX_BODY bytes)."""
+
+    MAX_BODY = 1024 * 1024
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                break  # client went away; let the app see that
+            body = message.get("body", b"")
+            size += len(body)
+            if size > self.MAX_BODY:
+                response = PlainTextResponse("Request too large", status_code=413)
+                await response(scope, receive, send)
+                return
+            chunks.append(body)
+            if not message.get("more_body", False):
+                break
+        replayed = False
+
+        async def replay() -> Message:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": b"".join(chunks), "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
 
 
 class HostGuard:

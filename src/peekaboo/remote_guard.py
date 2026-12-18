@@ -227,6 +227,9 @@ def recent_remote_looks(limit: int = 20) -> list[dict[str, Any]]:
     """The most recent remote looks, newest first."""
     with _lock:
         looks = _read_looks()
+    # The file is kept oldest first; reverse it, then sort stably by time, so two looks with
+    # the same timestamp (Windows' clock can tick coarsely) still come out newest first.
+    looks.reverse()
     looks.sort(key=lambda look: look["time"], reverse=True)
     return looks[: max(0, limit)]
 

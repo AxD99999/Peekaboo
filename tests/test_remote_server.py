@@ -657,3 +657,32 @@ def test_port_in_use_gives_clear_error():
         assert not server.running
     finally:
         blocker.close()
+
+
+def test_body_is_read_before_a_refusal():
+    """A 401 must come after the whole body was read (Windows resets the socket otherwise)."""
+    import anyio
+
+    from peekaboo.remote_server import BodyBuffer
+
+    seen = []
+
+    async def app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 401, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    messages = [
+        {"type": "http.request", "body": b"ab", "more_body": True},
+        {"type": "http.request", "body": b"cd", "more_body": False},
+    ]
+
+    async def receive():
+        msg = messages.pop(0)
+        seen.append(msg["body"])
+        return msg
+
+    async def send(message):
+        pass
+
+    anyio.run(BodyBuffer(app), {"type": "http", "method": "POST"}, receive, send)
+    assert seen == [b"ab", b"cd"]
