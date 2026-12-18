@@ -46,7 +46,7 @@ def test_bad_monitor_number():
 def test_over_the_protocol(monkeypatch):
     st.write_heartbeat()
     monkeypatch.setattr(capture, "take", fake_take)
-    monkeypatch.setattr(mcp_server.build_response, "__defaults__", (0, fake_take))
+    monkeypatch.setattr(mcp_server.build_response, "__defaults__", (0, fake_take, True))
 
     async def run():
         async with create_connected_server_and_client_session(mcp_server.mcp._mcp_server) as client:

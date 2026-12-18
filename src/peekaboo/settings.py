@@ -33,6 +33,17 @@ DEFAULTS: dict[str, Any] = {
     # Total size budget for all pictures in one answer (before base64 encoding).
     "max_total_kb": 700,
     "welcomed": False,
+    # Remote access (Claude in the cloud, through a Tailscale Funnel address).
+    # Off on a fresh install. The tray remembers the choice across restarts.
+    "remote_enabled": False,
+    # Port of the local web server (only reachable from this PC; the tunnel forwards to it).
+    "remote_port": 8765,
+    # Public https address, if the person typed one. Empty means "ask Tailscale".
+    "remote_public_url": "",
+    # Remote looks only work if the PC was used (keyboard or mouse) this recently.
+    "remote_idle_minutes": 10,
+    # At most this many remote looks a minute.
+    "remote_max_looks_per_minute": 10,
 }
 
 HEARTBEAT_INTERVAL_SECONDS = 5
@@ -83,6 +94,9 @@ def _clean(data: Any) -> dict[str, Any]:
                 merged[key] = data[key]
     merged["paused"] = bool(merged["paused"])
     merged["welcomed"] = bool(merged["welcomed"])
+    merged["remote_enabled"] = bool(merged["remote_enabled"])
+    url = merged["remote_public_url"]
+    merged["remote_public_url"] = url.strip().rstrip("/") if isinstance(url, str) else ""
     if not isinstance(merged["hotkey"], str) or not merged["hotkey"].strip():
         merged["hotkey"] = DEFAULT_HOTKEY
     apps = merged["hidden_apps"] if isinstance(merged["hidden_apps"], list) else []
@@ -93,7 +107,13 @@ def _clean(data: Any) -> dict[str, Any]:
             if name not in seen:
                 seen.append(name)
     merged["hidden_apps"] = seen
-    for key, low, high in (("max_image_side", 400, 8000), ("max_total_kb", 100, 5000)):
+    for key, low, high in (
+        ("max_image_side", 400, 8000),
+        ("max_total_kb", 100, 5000),
+        ("remote_port", 1024, 65535),
+        ("remote_idle_minutes", 1, 1440),
+        ("remote_max_looks_per_minute", 1, 60),
+    ):
         try:
             merged[key] = max(low, min(high, int(merged[key])))
         except (TypeError, ValueError):

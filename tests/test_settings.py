@@ -46,3 +46,16 @@ def test_limits_clamped():
     assert s["max_total_kb"] == 700
     raw = json.loads((st.data_dir() / "settings.json").read_text())
     assert raw["max_image_side"] == 400
+
+
+def test_remote_off_by_default_and_remembered():
+    s = st.load_settings()
+    assert s["remote_enabled"] is False
+    assert s["remote_port"] == 8765
+    assert s["remote_idle_minutes"] == 10
+    s["remote_enabled"] = True
+    s["remote_public_url"] = " https://pc.example.ts.net/ "
+    st.save_settings(s)
+    s2 = st.load_settings()
+    assert s2["remote_enabled"] is True
+    assert s2["remote_public_url"] == "https://pc.example.ts.net"
