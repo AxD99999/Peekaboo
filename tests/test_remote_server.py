@@ -304,22 +304,68 @@ def test_not_allowed_on_the_pc_gives_no_code():
     assert server.connected_clients() == []
 
 
+def new_request(client, client_id=None):
+    client_id = client_id or register(client).json()["client_id"]
+    _, challenge = pkce()
+    return pair_request_id(start_sign_in(client, client_id, challenge))
+
+
 def test_pair_page_without_code_or_request():
     allow = Allow()
     server = RemoteServer(allow)
     with TestClient(server.app, base_url=BASE, follow_redirects=False) as client:
         assert client.get("/pair?request=<script>").status_code == 400
-        client_id = register(client).json()["client_id"]
-        _, challenge = pkce()
-        request_id = pair_request_id(start_sign_in(client, client_id, challenge))
-        page = client.post("/pair", data={"request": request_id, "code": "123456"})
-        assert page.status_code == 400 and "no code showing" in page.text
+        first = new_request(client)
+        no_code = client.post("/pair", data={"request": first, "code": "123456"})
+        assert no_code.status_code == 400 and "Check the code on your PC" in no_code.text
+
+        second = new_request(client)
         code = server.new_pairing_code()
         wrong = "000000" if code != "000000" else "111111"
-        for _ in range(5):
+        wrong_page = client.post("/pair", data={"request": second, "code": wrong})
+        # No code showing and a wrong code look exactly the same from outside.
+        assert (wrong_page.status_code, wrong_page.text.replace(second, first)) == (
+            no_code.status_code,
+            no_code.text,
+        )
+    assert allow.asked == []
+
+
+def test_three_wrong_codes_end_that_sign_in_request():
+    allow = Allow()
+    server = RemoteServer(allow)
+    with TestClient(server.app, base_url=BASE, follow_redirects=False) as client:
+        request_id = new_request(client)
+        code = server.new_pairing_code()
+        wrong = "000000" if code != "000000" else "111111"
+        for _ in range(2):
             page = client.post("/pair", data={"request": request_id, "code": wrong})
-        assert "Too many wrong tries" in page.text
+            assert page.status_code == 400 and "Check the code on your PC" in page.text
+        page = client.post("/pair", data={"request": request_id, "code": wrong})
+        assert page.status_code == 400 and "Too many wrong tries" in page.text
+        # That request is dead, even with the right code...
         page = client.post("/pair", data={"request": request_id, "code": code})
+        assert page.status_code == 400 and "expired" in page.text
+        assert allow.asked == []
+        # ...but the code still works for a fresh request.
+        page = client.post("/pair", data={"request": new_request(client), "code": code})
+        assert page.status_code == 303
+    assert allow.asked == ["Claude"]
+
+
+def test_ten_wrong_codes_across_requests_cancel_the_code():
+    allow = Allow()
+    server = RemoteServer(allow)
+    with TestClient(server.app, base_url=BASE, follow_redirects=False) as client:
+        client_id = register(client).json()["client_id"]
+        code = server.new_pairing_code()
+        wrong = "000000" if code != "000000" else "111111"
+        for i in range(10):
+            if i % 3 == 0:
+                request_id = new_request(client, client_id)
+            client.post("/pair", data={"request": request_id, "code": wrong})
+        assert not server.auth.pairing.active()
+        page = client.post("/pair", data={"request": new_request(client, client_id), "code": code})
         assert page.status_code == 400
     assert allow.asked == []
 
@@ -340,10 +386,62 @@ def test_refresh_tokens_rotate(server):
         new = new.json()
         assert new["refresh_token"] != tokens["refresh_token"]
         assert new["access_token"] != tokens["access_token"]
-        assert refresh(tokens["refresh_token"]).status_code == 400  # old one is used up
         assert mcp_call(client, tokens["access_token"], "tools/list").status_code == 401
         assert mcp_call(client, new["access_token"], "tools/list").status_code == 200
-        assert refresh(new["refresh_token"]).status_code == 200
+        newer = refresh(new["refresh_token"])
+        assert newer.status_code == 200
+        assert mcp_call(client, newer.json()["access_token"], "tools/list").status_code == 200
+
+
+def test_reused_refresh_token_signs_out_the_whole_family(server, peekaboo_home):
+    with TestClient(server.app, base_url=BASE, follow_redirects=False) as client:
+        client_id, tokens = sign_in(server, client)
+        other_id, other = sign_in(server, client)  # a second, separate sign-in
+
+        def refresh(token, cid=client_id):
+            return client.post(
+                "/token",
+                data={"grant_type": "refresh_token", "refresh_token": token, "client_id": cid},
+                headers=ANTHROPIC_IP,
+            )
+
+        first = refresh(tokens["refresh_token"]).json()
+        second = refresh(first["refresh_token"]).json()
+        assert mcp_call(client, second["access_token"], "tools/list").status_code == 200
+        # Someone replays the very first refresh token (already swapped out).
+        assert refresh(tokens["refresh_token"]).status_code == 400
+        assert mcp_call(client, second["access_token"], "tools/list").status_code == 401
+        assert refresh(second["refresh_token"]).status_code == 400
+        # The other sign-in is untouched.
+        assert mcp_call(client, other["access_token"], "tools/list").status_code == 200
+        assert refresh(other["refresh_token"], other_id).status_code == 200
+
+    stored = json.loads((peekaboo_home / "remote_auth.json").read_text(encoding="utf-8"))
+    assert stored["rotated_refresh_tokens"]
+    assert tokens["refresh_token"] not in json.dumps(stored)
+    log = (peekaboo_home / "peekaboo.log").read_text(encoding="utf-8")
+    assert "used again" in log and tokens["refresh_token"] not in log
+
+
+def test_rotated_tokens_survive_restart(peekaboo_home):
+    server = RemoteServer(Allow())
+    with TestClient(server.app, base_url=BASE, follow_redirects=False) as client:
+        client_id, tokens = sign_in(server, client)
+        new = client.post(
+            "/token",
+            data={"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"], "client_id": client_id},
+            headers=ANTHROPIC_IP,
+        ).json()
+    again = RemoteServer(Allow())
+    with TestClient(again.app, base_url=BASE, follow_redirects=False) as client:
+        assert mcp_call(client, new["access_token"], "tools/list").status_code == 200
+        replay = client.post(
+            "/token",
+            data={"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"], "client_id": client_id},
+            headers=ANTHROPIC_IP,
+        )
+        assert replay.status_code == 400
+        assert mcp_call(client, new["access_token"], "tools/list").status_code == 401
 
 
 def test_disconnect_all_kills_tokens(server):
@@ -386,8 +484,70 @@ def test_token_endpoint_only_answers_anthropic(server):
             headers=ANTHROPIC_IP,
         )
         assert passed.status_code != 403
+        # No X-Forwarded-For at all: the address is unknown, so it's refused too.
+        missing = client.post("/token", data={"grant_type": "refresh_token", "refresh_token": "x", "client_id": "y"})
+        assert missing.status_code == 403
         # The sign-in pages come from the person's own browser, so no address check there.
         assert client.get("/pair?request=x", headers={"X-Forwarded-For": "203.0.113.7"}).status_code == 400
+        assert client.get("/pair?request=x").status_code == 400
+        assert register(client).status_code == 201
+
+
+def test_look_without_address_is_refused(monkeypatch):
+    """Real guard: everything allowed except that X-Forwarded-For is missing."""
+    from peekaboo import winapi
+
+    st.save_settings({"remote_enabled": True})
+    st.write_heartbeat()
+    monkeypatch.setattr(winapi, "is_workstation_locked", lambda: False)
+    monkeypatch.setattr(winapi, "seconds_since_last_input", lambda: 1.0)
+    monkeypatch.setattr(mcp_server, "build_response", lambda *a, **k: pytest.fail("looked"))
+    server = RemoteServer(Allow())
+    with TestClient(server.app, base_url=BASE, follow_redirects=False) as client:
+        _, tokens = sign_in(server, client)
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "look_at_screen", "arguments": {}}}
+        headers = dict(MCP_HEADERS, Authorization=f"Bearer {tokens['access_token']}")
+        result = client.post("/mcp", content=json.dumps(body), headers=headers)
+        assert result.json()["result"]["content"] == [
+            {"type": "text", "text": remote_guard.NOT_ANTHROPIC_MESSAGE}
+        ]
+        # Without a token it's still a plain 401 first (no address check before sign-in).
+        assert client.post("/mcp", content=json.dumps(body), headers=MCP_HEADERS).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "path, method",
+    [
+        ("/.well-known/oauth-authorization-server", "GET"),
+        ("/.well-known/oauth-protected-resource/mcp", "GET"),
+        ("/register", "POST"),
+        ("/authorize", "GET"),
+        ("/pair?request=x", "GET"),
+        ("/pair", "POST"),
+        ("/token", "POST"),
+        ("/revoke", "POST"),
+        ("/mcp", "POST"),
+    ],
+)
+def test_unknown_host_refused_everywhere(path, method):
+    server = RemoteServer(Allow(), public_url="https://pc.tail1234.ts.net")
+    with TestClient(server.app, base_url=BASE, follow_redirects=False) as client:
+        for host in ("evil.example", "evil.example:8765", "pc.tail1234.ts.net.evil.example", "[::2]:8765", ""):
+            response = client.request(method, path, json={}, headers={"Host": host, **ANTHROPIC_IP})
+            assert response.status_code == 400, (host, response.status_code)
+            assert response.text == "Invalid host header"
+        for host in ("127.0.0.1:8765", "localhost", "LOCALHOST:1234", "[::1]:8765", "pc.tail1234.ts.net"):
+            response = client.request(method, path, json={}, headers={"Host": host, **ANTHROPIC_IP})
+            assert response.text != "Invalid host header", host
+
+
+def test_cimd_client_id_with_bad_port_is_a_clean_refusal(server):
+    with TestClient(server.app, base_url=BASE, follow_redirects=False) as client:
+        _, challenge = pkce()
+        for url in ("https://claude.ai:abc/x", "https://claude.ai:99999/x"):
+            response = start_sign_in(client, url, challenge)
+            assert 400 <= response.status_code < 500, response.status_code
 
 
 def test_cimd_client_signs_in(monkeypatch):

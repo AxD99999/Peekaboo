@@ -10,6 +10,12 @@ from peekaboo import winapi
 ANTHROPIC_IP = "160.79.104.10"
 
 
+@pytest.fixture(autouse=True)
+def no_reservations(monkeypatch):
+    """Rate-limit reservations are kept in memory; start each test with none."""
+    monkeypatch.setattr(rg, "_reservations", [])
+
+
 @pytest.fixture
 def ready(monkeypatch):
     """Everything allowed: remote on, tray running, PC unlocked and in use."""
@@ -96,9 +102,9 @@ def test_not_anthropic(ready):
     assert rg.check_remote_look("not an ip") == rg.NOT_ANTHROPIC_MESSAGE
 
 
-def test_unknown_address_allowed_and_logged(ready):
-    assert rg.check_remote_look(None) is None
-    assert rg.check_remote_look(None) is None
+def test_unknown_address_refused_and_logged(ready):
+    assert rg.check_remote_look(None) == rg.NOT_ANTHROPIC_MESSAGE
+    assert rg.check_remote_look(None) == rg.NOT_ANTHROPIC_MESSAGE
     log = (st.data_dir() / "peekaboo.log").read_text(encoding="utf-8")
     assert log.count("client address unknown") == 1  # once a minute at most
 
@@ -110,6 +116,47 @@ def test_rate_limit(ready):
     assert rg.check_remote_look(ANTHROPIC_IP) is None
     rg.record_remote_look(1)
     assert rg.check_remote_look(ANTHROPIC_IP) == rg.RATE_LIMIT_MESSAGE
+    assert len(rg.recent_remote_looks()) == 3  # the reservation was filled in, not doubled
+
+
+def test_rate_limit_slot_is_claimed_at_check_time(ready):
+    """Two looks checked before either is recorded can't both slip under the limit."""
+    st.save_settings({"remote_enabled": True, "remote_max_looks_per_minute": 2})
+    rg.record_remote_look(1)
+    assert rg.check_remote_look(ANTHROPIC_IP) is None
+    assert rg.check_remote_look(ANTHROPIC_IP) == rg.RATE_LIMIT_MESSAGE
+    rg.record_remote_look(1)  # fills in the reservation
+    assert rg.check_remote_look(ANTHROPIC_IP) == rg.RATE_LIMIT_MESSAGE
+    data = json.loads((st.data_dir() / rg.LOOKS_FILE).read_text(encoding="utf-8"))
+    assert len(data) == 2
+
+
+def test_rate_limit_reservation_expires(ready):
+    """A look that passed the check but was never recorded holds its slot for 60 s only."""
+    st.save_settings({"remote_enabled": True, "remote_max_looks_per_minute": 1})
+    assert rg.check_remote_look(ANTHROPIC_IP) is None
+    assert rg.check_remote_look(ANTHROPIC_IP) == rg.RATE_LIMIT_MESSAGE
+    rg._reservations[:] = [t - 61 for t in rg._reservations]  # a minute passes
+    assert rg.check_remote_look(ANTHROPIC_IP) is None
+
+
+def test_rate_limit_concurrent_checks(ready):
+    import threading
+
+    st.save_settings({"remote_enabled": True, "remote_max_looks_per_minute": 3})
+    results = []
+    barrier = threading.Barrier(8)
+
+    def ask():
+        barrier.wait()
+        results.append(rg.check_remote_look(ANTHROPIC_IP))
+
+    threads = [threading.Thread(target=ask) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count(None) == 3
 
 
 def test_rate_limit_only_counts_last_minute(ready):
@@ -161,14 +208,15 @@ def test_order_of_checks(monkeypatch):
     [
         ({"X-Forwarded-For": "160.79.104.5"}, "160.79.104.5"),
         ({"x-forwarded-for": " 160.79.104.5 "}, "160.79.104.5"),
-        ({"X-FORWARDED-FOR": "160.79.104.5, 10.0.0.1, 1.2.3.4"}, "160.79.104.5"),
+        ({"X-FORWARDED-FOR": "160.79.104.5, 10.0.0.1, 1.2.3.4"}, "1.2.3.4"),  # last one counts
+        ({"X-Forwarded-For": "1.2.3.4, 160.79.104.5"}, "160.79.104.5"),  # appended by a proxy
         ({"X-Forwarded-For": "::ffff:160.79.104.5"}, "160.79.104.5"),
         ({"X-Forwarded-For": "2001:db8::1"}, "2001:db8::1"),
         ({"X-Forwarded-For": "[2001:db8::1]:443"}, "2001:db8::1"),
         ({"X-Forwarded-For": "160.79.104.5:5555"}, "160.79.104.5"),
         ({"X-Forwarded-For": "garbage"}, None),
         ({"X-Forwarded-For": ""}, None),
-        ({"X-Forwarded-For": ", 160.79.104.5"}, None),
+        ({"X-Forwarded-For": "160.79.104.5, "}, None),
         ({"Host": "example.com"}, None),
         ({}, None),
     ],
@@ -180,7 +228,7 @@ def test_client_ip_from_headers(headers, expected):
 def test_client_ip_from_starlette_headers():
     starlette = pytest.importorskip("starlette.datastructures")
     headers = starlette.Headers(raw=[(b"x-forwarded-for", b"160.79.104.7, 9.9.9.9")])
-    assert rg.client_ip_from_headers(headers) == "160.79.104.7"
+    assert rg.client_ip_from_headers(headers) == "9.9.9.9"
 
 
 def test_is_funnel_request():
@@ -201,10 +249,11 @@ def test_is_funnel_request():
         ("127.0.0.1", False),
         ("nonsense", False),
         ("", False),
-        (None, True),
+        (None, False),  # address unknown: refused
     ],
 )
-def test_ip_allowed(ip, allowed):
+def test_ip_allowed(ip, allowed, monkeypatch):
+    monkeypatch.setattr(rg, "_last_unknown_log", 0.0)
     assert rg.ip_allowed(ip) is allowed
 
 

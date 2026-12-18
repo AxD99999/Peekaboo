@@ -30,6 +30,7 @@ if IS_WINDOWS:
     _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
     _user32.GetAsyncKeyState.restype = ctypes.c_short
     _user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+    _user32.MessageBoxW.restype = ctypes.c_int
     _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     _kernel32.OpenProcess.restype = wintypes.HANDLE
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -108,11 +109,29 @@ def claim_single_instance(name: str) -> bool:
     return True
 
 
+MB_YESNO = 0x4
+MB_ICONQUESTION = 0x20
+MB_ICONINFORMATION = 0x40
+MB_SETFOREGROUND = 0x10000
+MB_TOPMOST = 0x40000
+_MB_IN_FRONT = MB_TOPMOST | MB_SETFOREGROUND  # a tray app has no window: don't open behind others
+IDYES = 6
+
+
 def message_box(text: str, title: str = "peekaboo") -> None:
+    """Show a message in a small window (blocks until it's closed). Ctrl+C copies its text."""
     if IS_WINDOWS:
-        _user32.MessageBoxW(None, text, title, 0x40)  # information icon
+        _user32.MessageBoxW(None, text, title, MB_ICONINFORMATION | _MB_IN_FRONT)
     else:
         print(f"{title}: {text}", file=sys.stderr)
+
+
+def ask_yes_no(text: str, title: str = "peekaboo") -> bool:
+    """Ask a yes/no question in a small window (blocks). True only for Yes; False off Windows."""
+    if not IS_WINDOWS:
+        print(f"{title}: {text}", file=sys.stderr)
+        return False
+    return _user32.MessageBoxW(None, text, title, MB_YESNO | MB_ICONQUESTION | _MB_IN_FRONT) == IDYES
 
 
 def pressed_modifiers() -> list[str]:

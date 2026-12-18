@@ -7,11 +7,12 @@ app is running and not paused. Pause stops remote looks too.
 
 from __future__ import annotations
 
-import importlib
 import os
+import re
 import threading
 import time
 import webbrowser
+from urllib.parse import urlsplit
 
 import pystray
 from pynput import keyboard
@@ -33,15 +34,55 @@ NO_ADDRESS_HELP = (
 )
 
 
+# Tailscale may still be starting when Windows signs in: look for the address this often,
+# for this long, before starting remote access without one.
+ADDRESS_RETRY_SECONDS = 5.0
+ADDRESS_WAIT_SECONDS = 90.0
+# Remote access is on but has no address: keep looking this often, for this long, and
+# restart the server once the address shows up.
+ADDRESS_WATCH_SECONDS = 15.0
+ADDRESS_WATCH_FOR_SECONDS = 15 * 60.0
+
+_TAILSCALE_LINK = re.compile(r"https://login\.tailscale\.com/[^\s\"'<>]+")
+
+
 def _optional(name: str):
     """Import one of peekaboo's remote modules, or None if it isn't there.
 
-    Imported only when needed, so the tray still starts if remote access can't load."""
+    Imported only when needed, so the tray still starts if remote access can't load.
+    Each import is written out in full so PyInstaller sees it and bundles the module."""
     try:
-        return importlib.import_module(f"{__package__}.{name}")
+        if name == "tailscale":
+            from . import tailscale as module
+        elif name == "remote_server":
+            from . import remote_server as module
+        elif name == "remote_guard":
+            from . import remote_guard as module
+        elif name == "remote_auth":
+            from . import remote_auth as module
+        else:
+            raise ImportError(f"unknown peekaboo module {name}")
+        return module
     except Exception as exc:  # ImportError, or a broken module
         st.log(f"couldn't load {name}: {exc!r}")
         return None
+
+
+def tailscale_link(text: str) -> str | None:
+    """The first https://login.tailscale.com/... link in a message, or None. Only links on
+    login.tailscale.com are ever opened."""
+    match = _TAILSCALE_LINK.search(text or "")
+    if not match:
+        return None
+    link = match.group(0).rstrip(".,;:)]}")
+    try:
+        parts = urlsplit(link)
+    except ValueError:
+        return None
+    if parts.scheme != "https" or parts.hostname != "login.tailscale.com" or parts.port \
+            or parts.username or parts.password:
+        return None
+    return link
 
 
 def _copy_to_clipboard(text: str) -> bool:
@@ -93,15 +134,8 @@ def _copy_to_clipboard(text: str) -> bool:
     except Exception as exc:
         st.log(f"clipboard (Windows) failed: {exc!r}")
     try:
-        import tkinter as tk
-
-        root = tk.Tk()
-        root.withdraw()
-        root.clipboard_clear()
-        root.clipboard_append(text)
-        root.update()
-        root.destroy()
-        return True
+        # Through peekaboo's one Tk thread, never a second Tk of our own.
+        return dialogs.copy_text(text)
     except Exception as exc:
         st.log(f"clipboard (tk) failed: {exc!r}")
         return False
@@ -131,6 +165,7 @@ class TrayApp:
         self._flash_until = 0.0
         self._remote_flash_until = 0.0
         self._server = None  # remote_server.RemoteServer while remote access is on
+        self._funnel_url = ""  # last Tailscale address found (memory only, never saved)
         self._shown: tuple[str, bool] | None = None
         self.icon = pystray.Icon(
             "peekaboo", icons.make_icon(self._state()), self._tooltip(), menu=self._menu()
@@ -200,11 +235,12 @@ class TrayApp:
                 st.log(f"icon refresh failed: {exc!r}")
 
     def notify(self, text: str) -> None:
-        if len(text) > NOTIFY_MAX:
-            # Too long for a Windows notification (it would be dropped): show a small
-            # message window instead. Ctrl+C in that window copies its text, links included.
+        if len(text) > NOTIFY_MAX or "https://" in text:
+            # Too long for a Windows notification (it would be dropped), or it holds a link,
+            # which can't be clicked there: show a small message window instead. Ctrl+C in
+            # that window copies its text, links included.
             st.log(f"message: {text}")
-            threading.Thread(target=winapi.message_box, args=(text,), daemon=True).start()
+            self._in_background(lambda: winapi.message_box(text))
             return
         try:
             self.icon.notify(text, "peekaboo")
@@ -344,6 +380,20 @@ class TrayApp:
             st.log(f"tailscale check failed: {exc!r}")
             return None
 
+    def offer_link(self, message: str) -> None:
+        """Show a message that holds a Tailscale approval link, and offer to open it."""
+        link = tailscale_link(message)
+        if link is None:
+            self.notify(message)
+            return
+        st.log(f"message: {message}")
+
+        def work():
+            if winapi.ask_yes_no(f"{message}\n\nOpen the Tailscale page now?"):
+                webbrowser.open(link)
+
+        self._in_background(work)
+
     def _public_url(self, ts) -> str:
         typed = self.settings.get("remote_public_url") or ""
         if typed:
@@ -351,10 +401,55 @@ class TrayApp:
         if ts is None:
             return ""
         try:
-            return (ts.funnel_url() or "").rstrip("/")
+            found = (ts.funnel_url() or "").rstrip("/")
         except Exception as exc:
             st.log(f"tailscale address failed: {exc!r}")
-            return ""
+            found = ""
+        if found:
+            self._funnel_url = found
+            return found
+        # Tailscale may not answer for a moment (starting, reconnecting): the PC's address
+        # doesn't change, so the last one found this session still works.
+        return self._funnel_url
+
+    def _wait_for_address(self, ts, seconds: float) -> str:
+        """Look for the Tailscale address every few seconds, for up to ``seconds``."""
+        deadline = time.monotonic() + seconds
+        while True:
+            public = self._public_url(ts)
+            if public or time.monotonic() >= deadline:
+                return public
+            if self._stop.wait(ADDRESS_RETRY_SECONDS):
+                return ""
+
+    def start_remote_at_startup(self) -> bool:
+        """Turn remote access on at Windows sign-in. Tailscale may not be up yet, so wait
+        a while for its address before starting the server without one."""
+        ts = self._tailscale()
+        if ts is not None and not self._public_url(ts):
+            st.log("remote access: waiting for the Tailscale address")
+            if not self._wait_for_address(ts, ADDRESS_WAIT_SECONDS):
+                st.log("remote access: still no Tailscale address")
+        if self._stop.is_set():
+            return False
+        return self.turn_remote_on(at_startup=True)
+
+    def _watch_for_address(self, server) -> None:
+        """Remote access is on without an address: restart it once Tailscale has one."""
+        deadline = time.monotonic() + ADDRESS_WATCH_FOR_SECONDS
+        while time.monotonic() < deadline:
+            if self._stop.wait(ADDRESS_WATCH_SECONDS):
+                return
+            if self._server is not server or not self.remote_on():
+                return  # turned off or restarted meanwhile
+            public = self._public_url(self._tailscale())
+            if public:
+                st.log(f"remote access: Tailscale address found ({public}), restarting")
+                if self._remote_lock.locked() or self._server is not server:
+                    return
+                self.turn_remote_off(announce=False, remember=False)
+                self.turn_remote_on(at_startup=True)
+                return
 
     def _set_remote_enabled(self, on: bool) -> None:
         with self._lock:
@@ -426,7 +521,12 @@ class TrayApp:
                     0, "Remote access is on. Next: click Copy connector address and add it in Claude."
                 )
             for message in messages:
-                self.notify(message)
+                if tailscale_link(message):
+                    self.offer_link(message)
+                else:
+                    self.notify(message)
+            if not public_url and ts is not None:
+                threading.Thread(target=self._watch_for_address, args=(server,), daemon=True).start()
             return True
 
     def turn_remote_off(self, announce: bool = True, remember: bool = True) -> None:
@@ -489,7 +589,7 @@ class TrayApp:
             if _copy_to_clipboard(url):
                 note = "" if self.remote_on() else " Turn on remote access too."
                 self.notify(
-                    f"Copied {url}. In Claude, go to Customize > Connectors > "
+                    "Copied the connector address. In Claude, go to Customize > Connectors > "
                     f"Add custom connector and paste it.{note}"
                 )
             else:
@@ -617,7 +717,7 @@ class TrayApp:
                 f"Press {hotkeys.pretty(self.settings['hotkey'])} to pause."
             )
         if self.settings["remote_enabled"]:
-            self._in_background(lambda: self.turn_remote_on(at_startup=True))
+            self._in_background(self.start_remote_at_startup)
 
     def run(self) -> None:
         st.log(f"tray app started (version {__version__})")

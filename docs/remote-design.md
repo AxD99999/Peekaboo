@@ -35,9 +35,9 @@ New keys, all cleaned in `_clean`:
 ANTHROPIC_NETWORKS = ["160.79.104.0/21"]
 
 def client_ip_from_headers(headers: Mapping[str, str]) -> str | None
-    # First address in X-Forwarded-For (Tailscale Funnel sets it), else None.
+    # Last address in X-Forwarded-For (Tailscale Funnel overwrites it with the visitor's), else None.
 def ip_allowed(ip: str | None) -> bool
-    # True if ip is None (header missing: can't tell, log it) or inside ANTHROPIC_NETWORKS.
+    # True only if ip is inside ANTHROPIC_NETWORKS. Missing address (None) is refused.
 def check_remote_look(client_ip: str | None, now: float | None = None) -> str | None
     # None = allowed. Otherwise a short message for Claude explaining why not, in this order:
     # remote off, paused, tray not running, PC locked, PC idle > remote_idle_minutes,
@@ -60,7 +60,8 @@ AskAllow = Callable[[str], bool]   # blocking; shows the Allow window on the PC;
 
 class PairingCodes:
     def new_code(self) -> str      # 6 digits, valid 5 minutes, replaces the previous one
-    def check(self, code: str) -> bool  # single use; 5 wrong tries cancel the current code
+    def check(self, code: str) -> bool  # single use; 3 wrong tries kill one sign-in request,
+                                         # 10 in total cancel the code
     def active(self) -> bool
 
 class PeekabooAuth:

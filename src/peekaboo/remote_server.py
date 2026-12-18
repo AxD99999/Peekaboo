@@ -29,7 +29,10 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import Field
 from starlette.applications import Starlette
+from starlette.datastructures import Headers
+from starlette.responses import PlainTextResponse
 from starlette.routing import Route
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import mcp_server, remote_guard
 from . import settings as st
@@ -267,6 +270,12 @@ class RemoteServer:
                 routes[index] = metadata_route(self.issuer_url)
         routes.extend(self.auth.routes())
         app.add_middleware(TokenIPGuard)
+        # Added last, so it runs first: every path (sign-in pages, /token, metadata, /mcp)
+        # only answers our own host names, so DNS rebinding can't reach any of them.
+        allowed = {"127.0.0.1", "localhost", "::1"}
+        if self.public_url:
+            allowed.add((urlsplit(self.public_url).hostname or "").lower())
+        app.add_middleware(HostGuard, allowed_hosts=frozenset(allowed))
         return app
 
     def _make_tool(self) -> Callable[..., Any]:
@@ -307,6 +316,47 @@ class RemoteServer:
                 except Exception as exc:
                     st.log(f"remote: look hook failed: {exc!r}")
         return result
+
+
+class HostGuard:
+    """ASGI middleware: refuse any request whose Host header isn't one of ours (any port).
+
+    Like starlette's TrustedHostMiddleware, but it also understands "[::1]:8765".
+    """
+
+    def __init__(self, app: ASGIApp, allowed_hosts: frozenset[str]) -> None:
+        self.app = app
+        self.allowed_hosts = allowed_hosts
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in ("http", "websocket"):
+            host = _host_name(Headers(scope=scope).get("host", ""))
+            if host is None or host not in self.allowed_hosts:
+                st.log("remote: request refused (unknown Host header)")
+                response = PlainTextResponse("Invalid host header", status_code=400)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+def _host_name(value: str) -> str | None:
+    """The lower-case host name of a Host header ("name", "name:port", "[v6]:port"), else None."""
+    text = value.strip().lower()
+    if not text:
+        return None
+    if text.startswith("["):
+        end = text.find("]")
+        if end == -1:
+            return None
+        host, rest = text[1:end], text[end + 1 :]
+    elif text.count(":") <= 1:
+        host, _, port = text.partition(":")
+        rest = ":" + port if port else ""
+    else:
+        return None  # an IPv6 address must be in brackets
+    if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+        return None
+    return host.rstrip(".") or None
 
 
 def _http_request(ctx: Context) -> Any:

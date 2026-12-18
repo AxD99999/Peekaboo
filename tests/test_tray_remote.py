@@ -162,10 +162,24 @@ def env(monkeypatch):
     guard.recent_remote_looks = lambda limit=20: [{"time": 1.0, "monitors": 2}]
     for name, module in (("remote_server", server_mod), ("tailscale", ts), ("remote_guard", guard)):
         monkeypatch.setitem(sys.modules, f"peekaboo.{name}", module)
+        # tray.py imports these as ``from . import name``, which reads the package attribute
+        # first (set by any earlier real import), so point that at the fake too.
+        monkeypatch.setattr(peekaboo, name, module, raising=False)
+    boxes: list[str] = []
+    questions: list[str] = []
+    answers: list[bool] = []
+    opened: list[str] = []
 
     import peekaboo.tray as tray
 
-    yield types.SimpleNamespace(tray=tray, ts=ts)
+    monkeypatch.setattr(tray.winapi, "message_box", lambda text, *a: boxes.append(text))
+    monkeypatch.setattr(tray.winapi, "ask_yes_no",
+                        lambda text, *a: questions.append(text) or (answers.pop(0) if answers else False),
+                        raising=False)
+    monkeypatch.setattr(tray.webbrowser, "open", lambda url, *a, **k: opened.append(url) or True)
+
+    yield types.SimpleNamespace(tray=tray, ts=ts, boxes=boxes, questions=questions,
+                                answers=answers, opened=opened)
 
     for name in ("tray", "dialogs"):
         sys.modules.pop(f"peekaboo.{name}", None)
@@ -300,7 +314,17 @@ def test_copy_address(env, monkeypatch):
     app.turn_remote_on()
     app.on_copy_address()
     assert copied == ["https://pc.tail1234.ts.net/mcp"]
+    # a short plain notification (the address itself is on the clipboard)
     assert any("Add custom connector" in n for n in app.icon.notes)
+    assert not any("Add custom connector" in n for n in app.icon.notes)
+
+
+def test_couldnt_copy_shows_address_in_a_window(env, monkeypatch):
+    monkeypatch.setattr(env.tray, "_copy_to_clipboard", lambda text: False)
+    app = make_app(env, monkeypatch)
+    app.turn_remote_on()
+    app.on_copy_address()
+    assert env.boxes[-1] == "Couldn't copy. The address is https://pc.tail1234.ts.net/mcp"
 
 
 def test_copy_address_without_tailscale_points_to_guide(env, monkeypatch):
@@ -427,3 +451,127 @@ def test_long_message_goes_to_a_window(env, monkeypatch):
         time.sleep(0.01)
     assert boxes == [long_text]
     assert long_text not in app.icon.notes
+
+
+def test_link_messages_go_to_a_window(env, monkeypatch):
+    app = make_app(env, monkeypatch)
+    app.notify("See https://example.org for more.")
+    assert env.boxes == ["See https://example.org for more."]
+    assert app.icon.notes == []
+    app.notify("Short and plain.")
+    assert app.icon.notes == ["Short and plain."]
+
+
+APPROVAL = ("Tailscale needs you to allow Funnel (public access) once. Open this link, "
+            "sign in and approve it: https://login.tailscale.com/f/funnel?node=abc123 . Then turn "
+            "remote access off and on again in the peekaboo menu.")
+
+
+@pytest.mark.parametrize("say_yes", [True, False])
+def test_funnel_approval_offers_to_open_the_page(env, monkeypatch, say_yes):
+    env.ts.start_funnel = lambda port: (False, APPROVAL)
+    env.answers.append(say_yes)
+    app = make_app(env, monkeypatch)
+    assert app.turn_remote_on() is True
+    assert len(env.questions) == 1
+    assert env.questions[0].startswith(APPROVAL)
+    assert env.questions[0].endswith("Open the Tailscale page now?")
+    assert APPROVAL not in app.icon.notes and APPROVAL not in env.boxes
+    expected = ["https://login.tailscale.com/f/funnel?node=abc123"] if say_yes else []
+    assert env.opened == expected
+
+
+def test_tailscale_link_only_trusts_login_tailscale_com(env):
+    link = env.tray.tailscale_link
+    assert link(APPROVAL) == "https://login.tailscale.com/f/funnel?node=abc123"
+    assert link("go to https://login.tailscale.com/admin/acls.") == "https://login.tailscale.com/admin/acls"
+    assert link("https://login.tailscale.com.evil.example/x") is None
+    assert link("https://evil.example/login.tailscale.com/x") is None
+    assert link("http://login.tailscale.com/x") is None
+    assert link("no link here") is None
+    assert link("") is None
+
+
+def test_other_https_message_from_funnel_is_not_a_question(env, monkeypatch):
+    env.ts.start_funnel = lambda port: (True, "Tailscale Funnel is on at https://pc.tail1234.ts.net.")
+    app = make_app(env, monkeypatch)
+    app.turn_remote_on()
+    assert env.questions == [] and env.opened == []
+    assert "Tailscale Funnel is on at https://pc.tail1234.ts.net." in env.boxes
+
+
+def _late_address(env, ready_after):
+    calls = {"n": 0}
+
+    def funnel_url():
+        calls["n"] += 1
+        return "https://pc.tail1234.ts.net" if calls["n"] > ready_after else None
+
+    env.ts.funnel_url = funnel_url
+    return calls
+
+
+def test_startup_waits_for_the_tailscale_address(env, monkeypatch):
+    monkeypatch.setattr(env.tray, "ADDRESS_RETRY_SECONDS", 0.01)
+    calls = _late_address(env, ready_after=3)
+    settings = st.load_settings()
+    settings.update(remote_enabled=True, welcomed=True)
+    st.save_settings(settings)
+    app = make_app(env, monkeypatch)
+    try:
+        app._setup(app.icon)
+        assert calls["n"] >= 4
+        assert len(FakeServer.instances) == 1  # started once, with the address
+        assert FakeServer.instances[-1].public_url == "https://pc.tail1234.ts.net"
+        assert env.tray.NO_ADDRESS_HELP not in app.icon.notes
+        assert st.load_settings()["remote_public_url"] == ""  # nothing typed was saved
+    finally:
+        app._stop.set()
+
+
+def test_startup_without_address_tells_once_then_restarts_when_it_appears(env, monkeypatch):
+    monkeypatch.setattr(env.tray, "ADDRESS_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(env.tray, "ADDRESS_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(env.tray, "ADDRESS_WATCH_SECONDS", 0.01)
+    env.ts.funnel_url = lambda: None
+    app = make_app(env, monkeypatch)
+    try:
+        assert app.start_remote_at_startup() is True
+        first = FakeServer.instances[-1]
+        assert first.running and first.public_url == ""
+        assert app.icon.notes.count(env.tray.NO_ADDRESS_HELP) == 1
+        env.ts.funnel_url = lambda: "https://pc.tail1234.ts.net"
+        for _ in range(500):
+            if len(FakeServer.instances) > 1 and FakeServer.instances[-1].running:
+                break
+            time.sleep(0.01)
+        assert first.stopped
+        assert FakeServer.instances[-1].running
+        assert FakeServer.instances[-1].public_url == "https://pc.tail1234.ts.net"
+        assert st.load_settings()["remote_enabled"] is True
+    finally:
+        app._stop.set()
+
+
+def test_last_address_is_remembered_in_memory_only(env, monkeypatch):
+    app = make_app(env, monkeypatch)
+    app.turn_remote_on()
+    app.turn_remote_off(announce=False)
+    env.ts.funnel_url = lambda: None  # Tailscale not answering for a moment
+    app.turn_remote_on()
+    assert FakeServer.instances[-1].public_url == "https://pc.tail1234.ts.net"
+    assert st.load_settings()["remote_public_url"] == ""
+
+
+def test_remote_modules_are_imported_so_pyinstaller_sees_them():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    source = (root / "src" / "peekaboo" / "tray.py").read_text(encoding="utf-8")
+    assert "importlib" not in source and "__import__" not in source
+    for name in ("tailscale", "remote_server", "remote_guard", "remote_auth"):
+        assert f"from . import {name} as module" in source
+    workflow = (root / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+    tray_build = workflow.split("--name peekaboo `", 1)[1].split("packaging/peekaboo_tray.py", 1)[0]
+    for name in ("tailscale", "remote_server", "remote_auth", "remote_guard"):
+        assert f"--hidden-import peekaboo.{name}" in tray_build

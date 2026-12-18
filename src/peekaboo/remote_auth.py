@@ -12,8 +12,10 @@ How Claude connects:
    authorization code, which Claude swaps for tokens at ``/token`` (PKCE S256 checked by
    the MCP library).
 
-Access tokens last an hour; refresh tokens change on every use. Tokens are stored only as
-SHA-256 hashes in ``remote_auth.json``. Codes and tokens are never written to the log.
+Access tokens last an hour; refresh tokens change on every use. Every token pair from one
+sign-in shares a "family"; if a refresh token that was already swapped is used again (a
+sign it was copied), the whole family is signed out. Tokens are stored only as SHA-256
+hashes in ``remote_auth.json``. Codes and tokens are never written to the log.
 """
 
 from __future__ import annotations
@@ -61,7 +63,15 @@ AskAllow = Callable[[str], bool]  # blocking; shows the Allow window on the PC; 
 STORE_FILE = "remote_auth.json"
 
 PAIRING_CODE_SECONDS = 5 * 60
-PAIRING_MAX_WRONG = 5
+# Wrong pairing-code tries. Each pending sign-in request gets PAIR_REQUEST_MAX_WRONG tries,
+# then it's dead and Claude must start over. Because anyone can start many requests, the
+# code itself is also cancelled after PAIRING_MAX_WRONG wrong tries in total, across all
+# requests. Trade-off: a stranger can use up those tries and cancel the person's code (they
+# then make a new one in the tray), but can never get more than 10 guesses at one code
+# (a 1 in 100,000 chance). Raising the totals gives the person more slack and an attacker
+# more guesses; 3 per request and 10 per code is plenty for typos.
+PAIRING_MAX_WRONG = 10
+PAIR_REQUEST_MAX_WRONG = 3
 AUTH_CODE_SECONDS = 5 * 60
 ACCESS_TOKEN_SECONDS = 60 * 60
 REFRESH_TOKEN_SECONDS = 90 * 24 * 60 * 60
@@ -150,7 +160,7 @@ class PairingCodes:
             self._code = None
 
     def check(self, code: str) -> bool:
-        """True once for the right code. Five wrong tries cancel the current code."""
+        """True once for the right code. PAIRING_MAX_WRONG wrong tries cancel the current code."""
         typed = "".join(str(code or "").split())
         with self._lock:
             if not self._active_locked():
@@ -232,6 +242,9 @@ class PeekabooAuth:
         self._clients: dict[str, OAuthClientInformationFull] = {}
         self._access: dict[str, dict[str, Any]] = {}  # sha256(token) -> record
         self._refresh: dict[str, dict[str, Any]] = {}  # sha256(token) -> record
+        # sha256(swapped-out refresh token) -> {"family", "client_id", "expires_at"}, kept for
+        # the token's original lifetime so a second use can be spotted.
+        self._rotated: dict[str, dict[str, Any]] = {}
         self._codes: dict[str, AuthorizationCode] = {}  # sha256(code) -> code (memory only)
         self._pending: dict[str, dict[str, Any]] = {}  # request id -> pending sign-in
         self._cimd_cache: dict[str, tuple[float, OAuthClientInformationFull]] = {}
@@ -249,6 +262,7 @@ class PeekabooAuth:
             count = len(self._connected_client_ids())
             self._access.clear()
             self._refresh.clear()
+            self._rotated.clear()
             self._codes.clear()
             self._pending.clear()
             self._save()
@@ -295,13 +309,25 @@ class PeekabooAuth:
                 self._clients[client_id] = OAuthClientInformationFull.model_validate(raw)
             except (ValidationError, TypeError):
                 continue
-        for key, target in (("access_tokens", self._access), ("refresh_tokens", self._refresh)):
+        for key, target in (
+            ("access_tokens", self._access),
+            ("refresh_tokens", self._refresh),
+            ("rotated_refresh_tokens", self._rotated),
+        ):
             raw_tokens = data.get(key) or {}
             if not isinstance(raw_tokens, dict):
                 continue
             for digest, record in raw_tokens.items():
                 if isinstance(record, dict) and isinstance(record.get("client_id"), str):
                     target[digest] = record
+        # Tokens saved before families existed: one family per refresh token.
+        for digest, record in self._refresh.items():
+            if not isinstance(record.get("family"), str):
+                record["family"] = "old-" + digest[:16]
+        for record in self._access.values():
+            if not isinstance(record.get("family"), str):
+                linked = self._refresh.get(record.get("refresh") or "")
+                record["family"] = linked["family"] if linked else "old-" + secrets.token_hex(8)
         self._purge()
 
     def _save(self) -> None:
@@ -311,6 +337,7 @@ class PeekabooAuth:
             "clients": {cid: c.model_dump(mode="json", exclude_none=True) for cid, c in self._clients.items()},
             "access_tokens": self._access,
             "refresh_tokens": self._refresh,
+            "rotated_refresh_tokens": self._rotated,
         }
         try:
             st.write_json_atomic(self.store_path, data)
@@ -319,7 +346,7 @@ class PeekabooAuth:
 
     def _purge(self) -> None:
         now = time.time()
-        for table in (self._access, self._refresh):
+        for table in (self._access, self._refresh, self._rotated):
             for digest in [d for d, r in table.items() if _expired(r, now)]:
                 del table[digest]
         for digest in [d for d, c in self._codes.items() if c.expires_at < now]:
@@ -359,20 +386,35 @@ class PeekabooAuth:
         with self._lock:
             self._clients[info.client_id] = info
             self._trim_clients()
+            kept = info.client_id in self._clients
             self._save()
+        if not kept:
+            st.log("remote: client registration refused (too many sign-ins in progress)")
+            raise RegistrationError(
+                "invalid_client_metadata", "Too many sign-ins in progress; try again in a few minutes."
+            )
         st.log(f"remote: client registered ({info.client_name})")
 
     def _trim_clients(self) -> None:
-        """Keep at most MAX_CLIENTS registered clients; never drop connected ones."""
-        if len(self._clients) <= MAX_CLIENTS:
-            return
+        """Keep at most MAX_CLIENTS registered clients that hold no tokens. Call with the lock held.
+
+        The oldest token-less ones go first. Never drops a client that holds tokens, or one
+        that is mid sign-in (a pending /pair request or an unused authorization code, all
+        less than PENDING_SECONDS old).
+        """
+        self._purge()
         connected = self._connected_client_ids()
+        tokenless = [c for cid, c in self._clients.items() if cid not in connected]
+        if len(tokenless) <= MAX_CLIENTS:
+            return
+        busy = {p["client_id"] for p in self._pending.values()}
+        busy |= {c.client_id for c in self._codes.values()}
         spare = sorted(
-            (c for cid, c in self._clients.items() if cid not in connected),
+            (c for c in tokenless if c.client_id not in busy),
             key=lambda c: c.client_id_issued_at or 0,
-        )
-        while len(self._clients) > MAX_CLIENTS and spare:
-            victim = spare.pop(0)
+        )  # stable sort: same-second registrations stay oldest first
+        excess = len(tokenless) - MAX_CLIENTS
+        for victim in spare[:excess]:
             self._clients.pop(victim.client_id or "", None)
 
     async def _cimd_client(self, url: str) -> OAuthClientInformationFull | None:
@@ -485,12 +527,23 @@ class PeekabooAuth:
         pending = self._get_pending(request_id)
         if pending is None:
             return _page(EXPIRED_TITLE, EXPIRED_TEXT, status=400)
-        if not self.pairing.active():
-            return _form_page(request_id, pending["client_name"], NO_CODE_TEXT, status=400)
+        # No code showing and a wrong code get the same answer, so a stranger learns nothing.
         if not self.pairing.check(code):
             st.log("remote: wrong pairing code typed")
-            message = WRONG_CODE_TEXT if self.pairing.active() else TOO_MANY_TEXT
-            return _form_page(request_id, pending["client_name"], message, status=400)
+            dead = False
+            with self._lock:
+                pending = self._pending.get(request_id)
+                if pending is not None:
+                    pending["wrong"] = int(pending.get("wrong", 0)) + 1
+                    if pending["wrong"] >= PAIR_REQUEST_MAX_WRONG:
+                        del self._pending[request_id]
+                        dead = True
+            if pending is None:  # ran out meanwhile
+                return _page(EXPIRED_TITLE, EXPIRED_TEXT, status=400)
+            if dead:
+                st.log("remote: sign-in request ended after too many wrong codes")
+                return _page(TOO_MANY_TITLE, TOO_MANY_TEXT, status=400)
+            return _form_page(request_id, pending["client_name"], WRONG_CODE_TEXT, status=400)
         with self._lock:
             pending = self._pending.pop(request_id, None)
         if pending is None:  # used up meanwhile (double submit)
@@ -555,9 +608,13 @@ class PeekabooAuth:
         return token
 
     def _load_refresh_token(self, client: OAuthClientInformationFull, token: str) -> RefreshToken | None:
+        digest = _hash(token)
         with self._lock:
             self._purge()
-            record = self._refresh.get(_hash(token))
+            record = self._refresh.get(digest)
+            if record is None and digest in self._rotated:
+                self._refresh_reused(digest)
+                return None
         if record is None or record["client_id"] != client.client_id:
             return None
         return RefreshToken(
@@ -573,15 +630,52 @@ class PeekabooAuth:
     ) -> OAuthToken:
         with self._lock:
             digest = _hash(refresh.token)
-            if self._refresh.pop(digest, None) is None:
+            record = self._refresh.pop(digest, None)
+            if record is None:
+                if digest in self._rotated:  # two swaps of the same token at once
+                    self._refresh_reused(digest)
                 raise TokenError("invalid_grant", "refresh token already used")
             self._drop_access_for(digest)
-            token = self._issue(client, scopes, refresh.resource)
+            family = record.get("family") or secrets.token_hex(8)
+            self._rotated[digest] = {
+                "family": family,
+                "client_id": record["client_id"],
+                "expires_at": record.get("expires_at", 0),
+            }
+            token = self._issue(client, scopes, refresh.resource, family=family)
         return token
 
-    def _issue(self, client: OAuthClientInformationFull, scopes: list[str], resource: str | None) -> OAuthToken:
-        """New access + refresh token pair. Call with the lock held."""
+    def _refresh_reused(self, digest: str) -> None:
+        """A swapped-out refresh token came back: sign out its whole family. Lock held."""
+        family = self._rotated[digest].get("family")
+        dropped = self._drop_family(family)
+        self._save()
+        st.log(
+            "remote: an old sign-in token was used again (it may have been copied), so that "
+            f"session was signed out ({dropped} token(s) dropped)"
+        )
+
+    def _drop_family(self, family: Any) -> int:
+        """Drop every live access and refresh token of a family. Returns how many. Lock held."""
+        if not isinstance(family, str) or not family:
+            return 0
+        count = 0
+        for table in (self._access, self._refresh):
+            for d in [d for d, r in table.items() if r.get("family") == family]:
+                del table[d]
+                count += 1
+        return count
+
+    def _issue(
+        self,
+        client: OAuthClientInformationFull,
+        scopes: list[str],
+        resource: str | None,
+        family: str | None = None,
+    ) -> OAuthToken:
+        """New access + refresh token pair (a new family unless given). Call with the lock held."""
         now = time.time()
+        family = family or secrets.token_hex(8)
         access = secrets.token_urlsafe(32)
         refresh = secrets.token_urlsafe(32)
         refresh_digest = _hash(refresh)
@@ -594,6 +688,7 @@ class PeekabooAuth:
             "scopes": list(scopes),
             "resource": resource,
             "expires_at": int(now + REFRESH_TOKEN_SECONDS),
+            "family": family,
         }
         self._access[_hash(access)] = {
             "client_id": client_id,
@@ -601,6 +696,7 @@ class PeekabooAuth:
             "resource": resource,
             "expires_at": int(now + ACCESS_TOKEN_SECONDS),
             "refresh": refresh_digest,
+            "family": family,
         }
         self._save()
         return OAuthToken(
@@ -632,16 +728,18 @@ class PeekabooAuth:
     def _revoke_token(self, token: AccessToken | RefreshToken) -> None:
         digest = _hash(token.token)
         with self._lock:
+            record = self._access.get(digest) or self._refresh.get(digest)
+            if record is None:
+                return
             if digest in self._access:
                 refresh_digest = self._access.pop(digest).get("refresh")
                 if refresh_digest:
                     self._refresh.pop(refresh_digest, None)
                     self._drop_access_for(refresh_digest)
-            elif digest in self._refresh:
+            else:
                 del self._refresh[digest]
                 self._drop_access_for(digest)
-            else:
-                return
+            self._drop_family(record.get("family"))
             self._save()
         st.log("remote: a session was signed out by Claude")
 
@@ -669,7 +767,11 @@ def _cimd_host(url: str) -> str | None:
         return None  # never a bare address
     except ValueError:
         pass
-    if parts.port not in (None, 443):
+    try:
+        port = parts.port  # ValueError for "https://claude.ai:abc/x" or a port over 65535
+    except ValueError:
+        return None
+    if port not in (None, 443):
         return None
     if not any(host == d or host.endswith("." + d) for d in CIMD_ALLOWED_DOMAINS):
         return None
@@ -721,8 +823,9 @@ def _as_asgi(handler: Callable[[Request], Any]) -> ASGIApp:
 class TokenIPGuard:
     """Starlette middleware: /token only answers Anthropic's addresses.
 
-    The address comes from X-Forwarded-For (set by Tailscale Funnel). /authorize and /pair
-    are opened in the person's own browser, so they aren't limited this way.
+    The address comes from X-Forwarded-For (set by Tailscale Funnel); a request without one
+    is refused too. /authorize and /pair are opened in the person's own browser, so they
+    aren't limited this way.
     """
 
     def __init__(self, app: ASGIApp, paths: tuple[str, ...] = (TOKEN_PATH,)) -> None:
@@ -761,9 +864,13 @@ _PAGE_HEADERS = {
 EXPIRED_TITLE = "This sign-in has expired"
 EXPIRED_TEXT = "Go back to Claude and click Connect again."
 HOW_TO_TEXT = "Open the peekaboo icon by your clock and choose Connect Claude… to see the code."
-NO_CODE_TEXT = "There's no code showing on your PC right now. " + HOW_TO_TEXT
-WRONG_CODE_TEXT = "That code isn't right. Check the code on your PC and try again."
-TOO_MANY_TEXT = "Too many wrong tries, so that code was cancelled. " + HOW_TO_TEXT
+# One answer for "wrong code" and "no code showing", so a stranger learns nothing.
+WRONG_CODE_TEXT = (
+    "That code isn't right, or it has run out. Check the code on your PC and try again. "
+    "To see a new code, open the peekaboo icon by your clock and choose Connect Claude…."
+)
+TOO_MANY_TITLE = "Too many wrong tries"
+TOO_MANY_TEXT = "That sign-in was cancelled. Go back to Claude and click Connect again."
 NOT_ALLOWED_TEXT = (
     "Claude wasn't connected, because nobody clicked Allow on the PC in time. "
     "Go back to Claude and click Connect to try again."

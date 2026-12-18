@@ -47,11 +47,12 @@ def test_pairing_code_expires_after_five_minutes():
     assert not codes.check(code)
 
 
-def test_five_wrong_tries_cancel_the_code():
+def test_ten_wrong_tries_cancel_the_code():
+    assert remote_auth.PAIRING_MAX_WRONG == 10
     codes = PairingCodes()
     code = codes.new_code()
     wrong = "000000" if code != "000000" else "111111"
-    for _ in range(4):
+    for _ in range(9):
         assert not codes.check(wrong)
     assert codes.active()
     assert not codes.check(wrong)
@@ -200,6 +201,8 @@ def test_cimd_bad_documents_refused(doc, status):
         "https://claude.ai/",
         "https://claude.ai:8443/x",
         "https://user@claude.ai/x",
+        "https://claude.ai:abc/x",
+        "https://claude.ai:99999/x",
     ],
 )
 def test_cimd_only_fetched_from_claude_sites(url):
@@ -234,3 +237,81 @@ def test_disconnect_all_drops_tokens_and_counts_clients():
     assert PeekabooAuth(lambda name: True).connected_clients() == []
     log = (st.data_dir() / "peekaboo.log").read_text(encoding="utf-8")
     assert t1.access_token not in log
+
+
+# --- registration cap -------------------------------------------------------------------
+
+
+def _sign_in_params():
+    return AuthorizationParams(
+        state="s",
+        scopes=None,
+        code_challenge="x" * 43,
+        redirect_uri=AnyUrl(CLAUDE_CALLBACK),
+        redirect_uri_provided_explicitly=True,
+        resource=None,
+    )
+
+
+def test_registration_keeps_at_most_20_token_less_clients():
+    auth = PeekabooAuth(lambda name: True)
+
+    async def run():
+        await auth.provider.register_client(_client(client_id="connected"))
+        auth._issue(await auth.provider.get_client("connected"), [], None)
+        await auth.provider.register_client(_client(client_id="busy"))
+        await auth.provider.authorize(await auth.provider.get_client("busy"), _sign_in_params())
+        for i in range(25):
+            await auth.provider.register_client(_client(client_id=f"c{i}"))
+
+    anyio.run(run)
+    ids = set(auth._clients)
+    assert "connected" in ids and "busy" in ids  # never dropped
+    tokenless = ids - {"connected"}
+    assert len(tokenless) == remote_auth.MAX_CLIENTS == 20
+    assert {f"c{i}" for i in range(6)}.isdisjoint(ids)  # the oldest spare ones went first
+    assert {f"c{i}" for i in range(6, 25)} <= ids
+
+
+def test_registration_refused_when_every_spare_client_is_mid_sign_in():
+    auth = PeekabooAuth(lambda name: True)
+
+    async def run():
+        for i in range(remote_auth.MAX_CLIENTS):
+            await auth.provider.register_client(_client(client_id=f"c{i}"))
+            await auth.provider.authorize(await auth.provider.get_client(f"c{i}"), _sign_in_params())
+        with pytest.raises(RegistrationError):
+            await auth.provider.register_client(_client(client_id="one-too-many"))
+
+    anyio.run(run)
+    assert "one-too-many" not in auth._clients
+    assert len(auth._clients) == remote_auth.MAX_CLIENTS
+
+
+def test_old_tokens_without_family_still_work_and_rotate(peekaboo_home):
+    auth = PeekabooAuth(lambda name: True)
+
+    async def run():
+        await auth.provider.register_client(_client())
+        return auth._issue(await auth.provider.get_client("abc"), [], None)
+
+    token = anyio.run(run)
+    path = peekaboo_home / "remote_auth.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for table in ("access_tokens", "refresh_tokens"):
+        for record in data[table].values():
+            del record["family"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    again = PeekabooAuth(lambda name: True)
+
+    async def rotate():
+        client = await again.provider.get_client("abc")
+        refresh = await again.provider.load_refresh_token(client, token.refresh_token)
+        new = await again.provider.exchange_refresh_token(client, refresh, [])
+        assert await again.provider.load_access_token(token.access_token) is None
+        # Replaying the old one signs out the new pair too.
+        assert await again.provider.load_refresh_token(client, token.refresh_token) is None
+        assert await again.provider.load_access_token(new.access_token) is None
+
+    anyio.run(rotate)

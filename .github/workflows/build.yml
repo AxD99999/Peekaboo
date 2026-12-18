@@ -53,6 +53,10 @@ jobs:
             --collect-submodules uvicorn `
             --hidden-import python_multipart `
             --hidden-import anyio._backends._asyncio `
+            --hidden-import peekaboo.tailscale `
+            --hidden-import peekaboo.remote_server `
+            --hidden-import peekaboo.remote_auth `
+            --hidden-import peekaboo.remote_guard `
             packaging/peekaboo_tray.py
           if ($LASTEXITCODE) { throw "PyInstaller failed (tray)" }
           python -m PyInstaller @common --console --name peekaboo-mcp `

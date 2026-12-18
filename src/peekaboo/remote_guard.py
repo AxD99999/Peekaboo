@@ -7,7 +7,10 @@ Also keeps ``remote_looks.json``, the list of recent remote looks shown in the t
 
 About the visitor address: Tailscale Funnel's proxy sets ``X-Forwarded-For`` to the real
 visitor address (one value; it replaces whatever the visitor sent) and adds
-``Tailscale-Funnel-Request: ?1`` to requests that came in through Funnel.
+``Tailscale-Funnel-Request: ?1`` to requests that came in through Funnel. We read the
+*last* entry: with Funnel that is the only one, and a proxy that appends instead of
+replacing puts the address it saw last, so a visitor can't choose it. A request with no
+usable address is refused (everything from Claude's servers comes through Funnel).
 """
 
 from __future__ import annotations
@@ -56,6 +59,10 @@ RATE_LIMIT_MESSAGE = "Too many screenshots in the last minute; try again in a mi
 
 _lock = threading.Lock()
 _last_unknown_log = 0.0
+# Times of looks that passed check_remote_look but aren't in remote_looks.json yet. Each
+# counts toward the rate limit until record_remote_look fills it in, or for 60 s, so two
+# looks asked for at the same moment can't both slip under the limit.
+_reservations: list[float] = []
 
 
 # --- visitor address ------------------------------------------------------------------
@@ -95,11 +102,11 @@ def _parse_ip(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None
 
 
 def client_ip_from_headers(headers: Mapping[str, str]) -> str | None:
-    """First address in X-Forwarded-For (Tailscale Funnel sets it), else None."""
+    """Last address in X-Forwarded-For (Tailscale Funnel sets it), else None."""
     value = _header(headers, "x-forwarded-for")
     if not value:
         return None
-    ip = _parse_ip(value.split(",", 1)[0])
+    ip = _parse_ip(value.rsplit(",", 1)[-1])
     return str(ip) if ip is not None else None
 
 
@@ -109,7 +116,7 @@ def is_funnel_request(headers: Mapping[str, str]) -> bool:
 
 
 def ip_allowed(ip: str | None) -> bool:
-    """True if ip is None (header missing: can't tell, logged) or inside ANTHROPIC_NETWORKS."""
+    """True only if ip is inside ANTHROPIC_NETWORKS. None (address unknown) is refused, logged."""
     global _last_unknown_log
     if ip is None:
         now = time.time()
@@ -118,8 +125,8 @@ def ip_allowed(ip: str | None) -> bool:
             if should_log:
                 _last_unknown_log = now
         if should_log:
-            st.log("remote look: client address unknown, allowing it")
-        return True
+            st.log("remote: client address unknown (no X-Forwarded-For), refusing it")
+        return False
     parsed = _parse_ip(ip) if isinstance(ip, str) else None
     if parsed is None:
         return False
@@ -155,10 +162,21 @@ def check_remote_look(client_ip: str | None, now: float | None = None) -> str | 
         return _refuse(f"address {client_ip} is not Anthropic's", NOT_ANTHROPIC_MESSAGE)
     limit = int(settings["remote_max_looks_per_minute"])
     with _lock:
+        _drop_old_reservations(time.time())
         recent = [t for t in _look_times() if now - RATE_WINDOW_SECONDS < t <= now]
-    if len(recent) >= limit:
+        # A reservation from another thread may be a hair newer than our ``now``: count it.
+        reserved = [t for t in _reservations if now - RATE_WINDOW_SECONDS < t]
+        allowed = len(recent) + len(reserved) < limit
+        if allowed:
+            _reservations.append(now)  # claim the slot before letting go of the lock
+    if not allowed:
         return _refuse(f"rate limit ({limit} a minute)", RATE_LIMIT_MESSAGE)
     return None
+
+
+def _drop_old_reservations(now: float) -> None:
+    """Forget reservations older than the rate window. Call with _lock held."""
+    _reservations[:] = [t for t in _reservations if now - RATE_WINDOW_SECONDS < t]
 
 
 def _refuse(reason: str, message: str) -> str:
@@ -194,6 +212,8 @@ def record_remote_look(monitors: int, client: str = "Claude") -> None:
     """Append {"time", "monitors", "client"} to remote_looks.json (keep the last 50)."""
     entry = {"time": time.time(), "monitors": int(monitors), "client": str(client)}
     with _lock:
+        if _reservations:  # this look's slot is now in the file instead
+            _reservations.pop(0)
         looks = _read_looks()
         looks.append(entry)
         try:
