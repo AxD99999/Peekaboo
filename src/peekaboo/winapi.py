@@ -39,10 +39,28 @@ if IS_WINDOWS:
     _kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
     _kernel32.CreateMutexW.restype = wintypes.HANDLE
 
+    class _LASTINPUTINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+    _user32.GetLastInputInfo.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
+    _user32.GetLastInputInfo.restype = wintypes.BOOL
+    _kernel32.GetTickCount.argtypes = []
+    _kernel32.GetTickCount.restype = wintypes.DWORD
+    _user32.OpenInputDesktop.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _user32.OpenInputDesktop.restype = wintypes.HANDLE
+    _user32.GetUserObjectInformationW.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+    ]
+    _user32.GetUserObjectInformationW.restype = wintypes.BOOL
+    _user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+    _user32.CloseDesktop.restype = wintypes.BOOL
+
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _DWMWA_EXTENDED_FRAME_BOUNDS = 9
 _DWMWA_CLOAKED = 14
 _ERROR_ALREADY_EXISTS = 183
+_DESKTOP_SWITCHDESKTOP = 0x0100
+_UOI_NAME = 2
 
 _mutex_handle = None  # kept alive for the life of the process
 
@@ -207,3 +225,43 @@ def list_open_apps() -> list[tuple[str, str]]:
         if w.title and w.exe and w.exe not in OWN_EXES and w.exe not in found:
             found[w.exe] = w.title
     return sorted(found.items())
+
+
+def seconds_since_last_input() -> float | None:
+    """Seconds since the last keyboard or mouse input in this session. None if unknown."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        info = _LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if not _user32.GetLastInputInfo(ctypes.byref(info)):
+            return None
+        # Both are 32-bit millisecond tick counts, so subtract modulo 2**32 to survive the
+        # wraparound every 49.7 days.
+        elapsed_ms = (int(_kernel32.GetTickCount()) - int(info.dwTime)) & 0xFFFFFFFF
+        return elapsed_ms / 1000.0
+    except Exception:
+        return None
+
+
+def is_workstation_locked() -> bool | None:
+    """True if the PC is locked (or another secure desktop is up). None if it can't tell."""
+    if not IS_WINDOWS:
+        return None
+    try:
+        desk = _user32.OpenInputDesktop(0, False, _DESKTOP_SWITCHDESKTOP)
+        if not desk:
+            # The input desktop is the secure (Winlogon) desktop, which we may not open.
+            return True
+        try:
+            needed = wintypes.DWORD(0)
+            buf = ctypes.create_unicode_buffer(256)
+            if not _user32.GetUserObjectInformationW(
+                desk, _UOI_NAME, buf, ctypes.sizeof(buf), ctypes.byref(needed)
+            ):
+                return None
+            return buf.value.lower() != "default"
+        finally:
+            _user32.CloseDesktop(desk)
+    except Exception:
+        return None

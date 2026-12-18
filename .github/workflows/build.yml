@@ -50,6 +50,9 @@ jobs:
             --hidden-import pystray._win32 `
             --hidden-import pynput.keyboard._win32 `
             --hidden-import pynput.mouse._win32 `
+            --collect-submodules uvicorn `
+            --hidden-import python_multipart `
+            --hidden-import anyio._backends._asyncio `
             packaging/peekaboo_tray.py
           if ($LASTEXITCODE) { throw "PyInstaller failed (tray)" }
           python -m PyInstaller @common --console --name peekaboo-mcp `
@@ -62,6 +65,9 @@ jobs:
 
       - name: Test the tray app starts
         run: python ci/smoke_tray.py dist/peekaboo/peekaboo.exe
+
+      - name: Test remote access starts
+        run: python ci/smoke_remote.py dist/peekaboo/peekaboo.exe
 
       - name: Build the installer
         run: |

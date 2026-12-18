@@ -47,6 +47,15 @@ Right-click the eye icon by the clock (it may be under the little ^ arrow):
 - **Open peekaboo folder**: settings and a log file for troubleshooting
 - **Quit peekaboo**: while it's closed, Claude can't see your screen at all
 
+## Remote access
+
+Want Claude on the web, on your phone or Claude Duet to look too? Turn on **Remote access
+(Claude in the cloud)** in the eye icon's menu. It's off until you turn it on, needs the
+free Tailscale app, and only your own Claude account can connect (a code shown on the PC
+plus an **Allow** click on the PC). Pause and hidden apps work the same as always.
+
+Step-by-step guide: [docs/remote-setup.md](docs/remote-setup.md).
+
 ## Good to know
 
 - If the eye icon isn't running, Claude can't take screenshots. That's on purpose.
