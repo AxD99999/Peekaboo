@@ -316,7 +316,6 @@ def test_copy_address(env, monkeypatch):
     assert copied == ["https://pc.tail1234.ts.net/mcp"]
     # a short plain notification (the address itself is on the clipboard)
     assert any("Add custom connector" in n for n in app.icon.notes)
-    assert not any("Add custom connector" in n for n in app.icon.notes)
 
 
 def test_couldnt_copy_shows_address_in_a_window(env, monkeypatch):
