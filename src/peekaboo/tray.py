@@ -25,6 +25,7 @@ FLASH_SECONDS = 1.5
 REMOTE_FLASH_SECONDS = 3.0
 REMOTE_GUIDE_URL = "https://github.com/AxD99999/Peekaboo/blob/main/docs/remote-setup.md"
 REMOTE_LABEL = "Remote access (Claude in the cloud)"
+LOOK_NOTES_LABEL = "Notify me when Claude looks"
 TOOLTIP_MAX = 127  # Windows cuts tray tooltips at 127 characters
 NOTIFY_MAX = 250  # Windows notifications take at most 255 characters
 
@@ -158,6 +159,7 @@ class TrayApp:
         self._dialog_lock = threading.Lock()
         self._allow_lock = threading.Lock()  # one Allow window at a time
         self._remote_lock = threading.Lock()  # one remote on/off switch at a time
+        self._update_lock = threading.Lock()  # one update check at a time
         self._icon_lock = threading.Lock()
         self._stop = threading.Event()
         self._hotkey_listener: keyboard.GlobalHotKeys | None = None
@@ -212,11 +214,14 @@ class TrayApp:
             item("Connect to Claude again", self.on_reconnect),
             item("Open peekaboo folder", self.on_open_folder),
             item(f"peekaboo {__version__}", lambda *_: None, enabled=False),
+            item("Check for updates…", self.on_check_updates),
             pystray.Menu.SEPARATOR,
             item(REMOTE_LABEL, self.on_toggle_remote, checked=lambda _: self.remote_on()),
             item("Copy connector address", self.on_copy_address),
             item("Connect Claude…", self.on_connect_claude, enabled=lambda _: self.remote_on()),
             item("Remote looks…", self.on_remote_looks),
+            item(LOOK_NOTES_LABEL, self.on_toggle_look_notes,
+                 checked=lambda _: self.settings["remote_notify_looks"]),
             item("Disconnect all remote Claude sessions", self.on_disconnect_all),
             item("Remote setup guide", self.on_remote_guide),
             pystray.Menu.SEPARATOR,
@@ -653,7 +658,77 @@ class TrayApp:
         """Called from the web server's thread after each remote look."""
         self._remote_flash_until = time.time() + REMOTE_FLASH_SECONDS
         self._refresh()
-        self.notify("Claude looked at your screen remotely.")
+        # The look is already in peekaboo.log and the Remote looks list (remote_guard
+        # records it before calling this), so turning the message off loses no record.
+        if self.settings["remote_notify_looks"]:
+            self.notify("Claude looked at your screen remotely.")
+
+    def on_toggle_look_notes(self, *_args) -> None:
+        with self._lock:
+            on = not self.settings["remote_notify_looks"]
+            self.settings["remote_notify_looks"] = on
+            self._save()
+        st.log(f"look notifications {'on' if on else 'off'}")
+        self._refresh()
+        if on:
+            self.notify("peekaboo will tell you each time Claude looks at your screen remotely.")
+        else:
+            self.notify(
+                "No more messages when Claude looks. The icon still blinks red, and every "
+                "look is listed under Remote looks."
+            )
+
+    # ----- updates -----
+
+    def on_check_updates(self, *_args) -> None:
+        if not self._update_lock.acquire(blocking=False):
+            self.notify("peekaboo is already checking for updates.")
+            return
+
+        def work():
+            try:
+                self._check_and_install()
+            finally:
+                self._update_lock.release()
+
+        self._in_background(work)
+
+    def _check_and_install(self) -> None:
+        from . import updater
+
+        try:
+            found = updater.check()
+        except updater.UpdateError as exc:
+            self.notify(str(exc))
+            return
+        if found is None:
+            updater.remove_old_downloads()
+            self.notify(f"peekaboo is up to date (version {__version__}).")
+            return
+        size = f" ({found.size / (1024 * 1024):.0f} MB)" if found.size else ""
+        if not winapi.ask_yes_no(
+            f"peekaboo {found.version} is ready{size}. You have {__version__}.\n\n"
+            "Download and install it now? peekaboo closes for a moment and starts again "
+            "by itself. Your settings stay as they are."
+        ):
+            st.log(f"update {found.version} declined")
+            return
+        self.notify(f"Downloading peekaboo {found.version}…")
+        try:
+            path = updater.download(found)
+        except updater.UpdateError as exc:
+            self.notify(str(exc))
+            return
+        updater.remove_old_downloads(keep=path)
+        try:
+            updater.launch_installer(path)
+        except OSError as exc:
+            st.log(f"couldn't start the installer: {exc!r}")
+            self.notify("Couldn't start the installer. Details are in peekaboo.log.")
+            return
+        # The installer stops this app anyway; quitting first switches remote access off
+        # cleanly. It comes back after the update if it was on.
+        self.on_quit()
 
     def ask_allow(self, client_name: str) -> bool:
         """Called from the web server's thread when Claude signs in. Blocks until the

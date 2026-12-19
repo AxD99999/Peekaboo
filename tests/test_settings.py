@@ -59,3 +59,11 @@ def test_remote_off_by_default_and_remembered():
     s2 = st.load_settings()
     assert s2["remote_enabled"] is True
     assert s2["remote_public_url"] == "https://pc.example.ts.net"
+
+
+def test_look_notifications_on_by_default_and_remembered():
+    s = st.load_settings()
+    assert s["remote_notify_looks"] is True
+    s["remote_notify_looks"] = False
+    st.save_settings(s)
+    assert st.load_settings()["remote_notify_looks"] is False

@@ -574,3 +574,113 @@ def test_remote_modules_are_imported_so_pyinstaller_sees_them():
     tray_build = workflow.split("--name peekaboo `", 1)[1].split("packaging/peekaboo_tray.py", 1)[0]
     for name in ("tailscale", "remote_server", "remote_auth", "remote_guard"):
         assert f"--hidden-import peekaboo.{name}" in tray_build
+
+
+def test_look_notifications_can_be_turned_off(env, monkeypatch):
+    app = make_app(env, monkeypatch)
+    item = menu_item(app, "Notify me when Claude looks")
+    assert item.is_checked()  # on for a fresh install
+    app.turn_remote_on()
+    item.action()
+    assert not item.is_checked()
+    assert st.load_settings()["remote_notify_looks"] is False  # remembered
+    before = list(app.icon.notes)
+    FakeServer.instances[-1].on_remote_look(1)
+    assert app.icon.notes == before  # no message
+    assert same_image(app.icon.icon, icons.make_icon("remote_looking", remote=True))  # still blinks
+    item.action()
+    assert item.is_checked()
+    FakeServer.instances[-1].on_remote_look(1)
+    assert app.icon.notes[-1] == "Claude looked at your screen remotely."
+
+
+def test_look_notification_setting_survives_restart(env, monkeypatch):
+    s = st.load_settings()
+    s["remote_notify_looks"] = False
+    st.save_settings(s)
+    app = make_app(env, monkeypatch)
+    assert not menu_item(app, "Notify me when Claude looks").is_checked()
+
+
+class _FakeUpdater(types.ModuleType):
+    def __init__(self):
+        super().__init__("peekaboo.updater")
+        self.found = None
+        self.error = None
+        self.download_error = None
+        self.launched = []
+
+        class UpdateError(Exception):
+            pass
+
+        self.UpdateError = UpdateError
+
+    def check(self):
+        if self.error:
+            raise self.UpdateError(self.error)
+        return self.found
+
+    def download(self, found):
+        if self.download_error:
+            raise self.UpdateError(self.download_error)
+        return f"C:/updates/peekaboo-setup-{found.version}.exe"
+
+    def launch_installer(self, path):
+        self.launched.append(path)
+
+    def remove_old_downloads(self, keep=None):
+        pass
+
+
+@pytest.fixture
+def fake_updater(env, monkeypatch):
+    upd = _FakeUpdater()
+    monkeypatch.setitem(sys.modules, "peekaboo.updater", upd)
+    monkeypatch.setattr(peekaboo, "updater", upd, raising=False)
+    return upd
+
+
+def test_check_for_updates_up_to_date(env, monkeypatch, fake_updater):
+    app = make_app(env, monkeypatch)
+    menu_item(app, "Check for updates…").action()
+    assert app.icon.notes[-1] == f"peekaboo is up to date (version {peekaboo.__version__})."
+    assert env.questions == []
+
+
+def test_check_for_updates_error_is_shown(env, monkeypatch, fake_updater):
+    fake_updater.error = "Couldn't reach peekaboo's update page."
+    app = make_app(env, monkeypatch)
+    app.on_check_updates()
+    assert app.icon.notes[-1] == "Couldn't reach peekaboo's update page."
+
+
+def test_update_never_installs_without_a_yes(env, monkeypatch, fake_updater):
+    fake_updater.found = types.SimpleNamespace(version="9.9.9", size=40 * 1024 * 1024)
+    app = make_app(env, monkeypatch)
+    env.answers.append(False)
+    app.on_check_updates()
+    assert "9.9.9" in env.questions[-1] and "40 MB" in env.questions[-1]
+    assert fake_updater.launched == []
+    assert not app.icon.stopped
+
+
+def test_update_installs_after_yes_and_quits(env, monkeypatch, fake_updater):
+    fake_updater.found = types.SimpleNamespace(version="9.9.9", size=0)
+    app = make_app(env, monkeypatch)
+    app.turn_remote_on()
+    env.answers.append(True)
+    app.on_check_updates()
+    assert fake_updater.launched == ["C:/updates/peekaboo-setup-9.9.9.exe"]
+    assert app.icon.stopped
+    assert st.load_settings()["remote_enabled"] is True  # comes back after the update
+
+
+def test_bad_download_doesnt_install(env, monkeypatch, fake_updater):
+    fake_updater.found = types.SimpleNamespace(version="9.9.9", size=0)
+    fake_updater.download_error = "The downloaded installer didn't match its checksum."
+    app = make_app(env, monkeypatch)
+    env.answers.append(True)
+    app.on_check_updates()
+    assert fake_updater.launched == []
+    assert app.icon.notes[-1] == "The downloaded installer didn't match its checksum."
+    assert not app.icon.stopped

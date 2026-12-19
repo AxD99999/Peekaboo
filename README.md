@@ -45,6 +45,11 @@ Right-click the eye icon by the clock (it may be under the little ^ arrow):
 - **Connect to Claude again**: if Claude stops seeing peekaboo, click this, then fully quit
   and reopen Claude
 - **Open peekaboo folder**: settings and a log file for troubleshooting
+- **Check for updates…**: looks for a newer peekaboo. If there is one, it asks first,
+  then downloads it, checks it against its SHA-256 checksum and installs it. peekaboo
+  closes for a moment and starts again. Nothing is downloaded or installed without your click.
+- **Notify me when Claude looks**: a Windows notification on each remote look (on by
+  default; click to turn off). Looks are still logged and the icon still blinks.
 - **Quit peekaboo**: while it's closed, Claude can't see your screen at all
 
 ## Remote access
@@ -75,4 +80,10 @@ python -m peekaboo.mcp_server   # the plug-in, talks over stdin/stdout
 
 GitHub Actions (`.github/workflows/build.yml`) tests everything on Windows, builds the
 installer on every push. To publish one, create a release named after the version
-(for example `v0.1.0`) on GitHub; the workflow attaches `peekaboo-setup.exe` to it.
+(for example `v0.1.0`) on GitHub; the workflow attaches `peekaboo-setup.exe` and
+`peekaboo-setup.exe.sha256` to it.
+
+**Check for updates** reads the latest release through GitHub's public API, without a
+sign-in (peekaboo carries no GitHub token). So it only works once the releases can be read
+by anyone: while this repository is private it says it couldn't reach the update page.
+The address is `UPDATE_REPO` in `src/peekaboo/updater.py`.

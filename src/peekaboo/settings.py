@@ -44,6 +44,9 @@ DEFAULTS: dict[str, Any] = {
     "remote_idle_minutes": 10,
     # At most this many remote looks a minute.
     "remote_max_looks_per_minute": 10,
+    # Show a Windows notification on each remote look. On by default; the tray menu's
+    # "Notify me when Claude looks" turns it off. Looks are logged either way.
+    "remote_notify_looks": True,
 }
 
 HEARTBEAT_INTERVAL_SECONDS = 5
@@ -95,6 +98,7 @@ def _clean(data: Any) -> dict[str, Any]:
     merged["paused"] = bool(merged["paused"])
     merged["welcomed"] = bool(merged["welcomed"])
     merged["remote_enabled"] = bool(merged["remote_enabled"])
+    merged["remote_notify_looks"] = bool(merged["remote_notify_looks"])
     url = merged["remote_public_url"]
     merged["remote_public_url"] = url.strip().rstrip("/") if isinstance(url, str) else ""
     if not isinstance(merged["hotkey"], str) or not merged["hotkey"].strip():

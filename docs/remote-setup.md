@@ -59,7 +59,8 @@ internet) gets turned on in Part 2, step 2.
 1. Start a new chat in Claude (or in Claude Duet) and ask: **"What's on my screen right now?"**
 2. The first time, Claude may ask permission to use **Look at screen**. Allow it.
 3. The eye icon blinks red and a small Windows notification says Claude looked at your
-   screen remotely.
+   screen remotely. Don't want that message each time? Right-click the eye icon and click
+   **Notify me when Claude looks** to remove its tick (see Safety below).
 
 ## Safety
 
@@ -71,8 +72,11 @@ internet) gets turned on in Part 2, step 2.
 - **Only when you're around.** No remote looks while the PC is locked, or when the
   keyboard and mouse haven't been used for 10 minutes. Claude gets a short message saying
   why instead.
-- **You always know.** Each remote look shows a Windows notification. **Remote looks…**
-  in the menu lists the recent ones.
+- **You always know.** Each remote look makes the eye icon blink red, and **Remote looks…**
+  in the menu lists the recent ones (they're also in `peekaboo.log`). A Windows
+  notification pops up on each look too, unless you remove the tick from **Notify me when
+  Claude looks** in the menu. That tick is on for a new install, and peekaboo remembers
+  your choice. Turning it off only stops the pop-up: the blink and the record stay.
 - **Throw everyone out.** **Disconnect all remote Claude sessions** in the menu signs out
   every connected Claude at once. To use it again, click **Connect** in Claude and enter a
   new code.

@@ -41,6 +41,9 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 Filename: "{app}\peekaboo.exe"; Parameters: "--register"; StatusMsg: "Connecting peekaboo to Claude..."; Flags: runhidden waituntilterminated
 Filename: "{app}\peekaboo.exe"; Description: "Start peekaboo now"; Flags: nowait postinstall skipifsilent
+; "Check for updates" in the tray runs this installer with /SILENT /STARTAFTER=1: start the
+; tray again afterwards (a plain silent install, like the CI test, doesn't).
+Filename: "{app}\peekaboo.exe"; Flags: nowait; Check: StartAfterUpdate
 
 [UninstallRun]
 Filename: "{app}\peekaboo.exe"; Parameters: "--unregister"; Flags: runhidden waituntilterminated; RunOnceId: "Disconnect"
@@ -48,6 +51,11 @@ Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM peekaboo.exe"; Flags: runhid
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM peekaboo-mcp.exe"; Flags: runhidden waituntilterminated; RunOnceId: "StopPlugin"
 
 [Code]
+function StartAfterUpdate: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:STARTAFTER|0}') = '1');
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;

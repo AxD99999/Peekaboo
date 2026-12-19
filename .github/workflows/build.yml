@@ -57,6 +57,7 @@ jobs:
             --hidden-import peekaboo.remote_server `
             --hidden-import peekaboo.remote_auth `
             --hidden-import peekaboo.remote_guard `
+            --hidden-import peekaboo.updater `
             packaging/peekaboo_tray.py
           if ($LASTEXITCODE) { throw "PyInstaller failed (tray)" }
           python -m PyInstaller @common --console --name peekaboo-mcp `
@@ -94,13 +95,22 @@ jobs:
           python ci/check_install.py removed $dir
           if ($LASTEXITCODE) { throw "uninstall check failed" }
 
+      - name: Write the installer's checksum
+        run: |
+          $hash = (Get-FileHash installer/Output/peekaboo-setup.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  peekaboo-setup.exe" | Set-Content -NoNewline -Encoding ascii installer/Output/peekaboo-setup.exe.sha256
+          Get-Content installer/Output/peekaboo-setup.exe.sha256
+
       - uses: actions/upload-artifact@v4
         with:
           name: peekaboo-setup-${{ steps.version.outputs.version }}
-          path: installer/Output/peekaboo-setup.exe
+          path: |
+            installer/Output/peekaboo-setup.exe
+            installer/Output/peekaboo-setup.exe.sha256
 
       - name: Attach the installer to the release
         if: github.event_name == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload $env:GITHUB_REF_NAME installer/Output/peekaboo-setup.exe --clobber
+        # "Check for updates" in the tray reads both files from the latest release.
+        run: gh release upload $env:GITHUB_REF_NAME installer/Output/peekaboo-setup.exe installer/Output/peekaboo-setup.exe.sha256 --clobber
