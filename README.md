@@ -14,7 +14,8 @@ a screenshot by itself and answers.
 ## Install
 
 1. On this repo's GitHub page, click **Releases** on the right, open the newest one, and
-   download **peekaboo-setup.exe**.
+   download **peekaboo-setup.exe**. After that, **Check for updates…** in the eye icon's
+   menu installs new versions for you.
 2. Run it. Windows may show a blue "Windows protected your PC" box, because the installer
    isn't signed. Click **More info**, then **Run anyway**.
 3. Click through the installer. It connects peekaboo to the Claude desktop app and to
@@ -79,11 +80,11 @@ python -m peekaboo.mcp_server   # the plug-in, talks over stdin/stdout
 ```
 
 GitHub Actions (`.github/workflows/build.yml`) tests everything on Windows, builds the
-installer on every push. To publish one, create a release named after the version
-(for example `v0.1.0`) on GitHub; the workflow attaches `peekaboo-setup.exe` and
-`peekaboo-setup.exe.sha256` to it.
+installer on every push. Releases publish themselves: when a push to `main` carries a
+version (`__version__` in `src/peekaboo/__init__.py`) that has no release yet, the workflow
+publishes `v<version>` with `peekaboo-setup.exe` and `peekaboo-setup.exe.sha256` attached.
+To ship a new version, bump `__version__` and merge to `main`.
 
 **Check for updates** reads the latest release through GitHub's public API, without a
-sign-in (peekaboo carries no GitHub token). So it only works once the releases can be read
-by anyone: while this repository is private it says it couldn't reach the update page.
-The address is `UPDATE_REPO` in `src/peekaboo/updater.py`.
+sign-in (peekaboo carries no GitHub token), so this repository has to stay public for it
+to work. The address is `UPDATE_REPO` in `src/peekaboo/updater.py`.
