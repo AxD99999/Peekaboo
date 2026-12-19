@@ -53,8 +53,14 @@ mcp = FastMCP("peekaboo", instructions=SERVER_INSTRUCTIONS)
 Taker = Callable[[int, dict[str, Any]], list[capture.Shot]]
 
 
-def build_response(monitor: int = 0, take: Taker = capture.take) -> list[Any] | str:
-    """Everything the tool does, separated out so it can be tested without a screen."""
+def build_response(
+    monitor: int = 0, take: Taker = capture.take, record: bool = True
+) -> list[Any] | str:
+    """Everything the tool does, separated out so it can be tested without a screen.
+
+    ``record=False`` skips writing last_capture.json (the amber blink); the remote server
+    uses it because it shows its own signs for remote looks.
+    """
     if not st.tray_is_running():
         st.log("screenshot refused: tray app not running")
         return NOT_RUNNING_MESSAGE
@@ -69,7 +75,8 @@ def build_response(monitor: int = 0, take: Taker = capture.take) -> list[Any] | 
     except Exception as exc:  # report the problem to Claude instead of crashing
         st.log(f"screenshot failed: {exc!r}")
         return f"peekaboo couldn't take a screenshot: {exc}"
-    st.record_capture()
+    if record:
+        st.record_capture()
     st.log(f"screenshot taken: {len(shots)} monitor(s)")
 
     when = time.strftime("%H:%M:%S")
