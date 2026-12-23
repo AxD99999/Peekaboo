@@ -98,6 +98,8 @@ async def main(exe: str) -> None:
                 print(texts)
                 assert magenta(res) > 10_000, "the test window didn't show up"
                 print("ok: shows one window")
+                if "teh cat" not in texts:
+                    subprocess.run([sys.executable, str(Path(__file__).with_name("dump_text.py")), "Smoke letter"])
                 assert "text selected" in texts and "teh cat" in texts, "selected text not read"
                 assert "before" not in texts, "sent more than the selection"
                 print("ok: reads the selected text")

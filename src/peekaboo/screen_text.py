@@ -22,7 +22,7 @@ _CONTROL_TYPE = 30003
 _IS_PASSWORD = 30019
 _IS_OFFSCREEN = 30022
 _HAS_TEXT_PATTERN = 30040
-_EDIT, _DOCUMENT = 50004, 50030
+_EDIT, _DOCUMENT, _TEXT = 50004, 50030, 50020
 _DESCENDANTS = 4
 
 _busy = threading.Lock()  # held while a read runs, so stuck apps can't pile up threads
@@ -50,7 +50,10 @@ def tidy(text: str, limit: int = MAX_CHARS) -> str:
 def read(hwnd: int, timeout: float = TIMEOUT_SECONDS) -> ScreenText | None:
     """Text from the window, or None if there's none, it fails, or it takes too long."""
     # Waiting here covers a first look that comes while warm_up is still loading.
-    if sys.platform != "win32" or not _busy.acquire(timeout=timeout):
+    if sys.platform != "win32":
+        return None
+    if not _busy.acquire(timeout=timeout):
+        st.log("reading text skipped: still busy with an earlier read")
         return None
     result: list[ScreenText | None] = []
 
@@ -101,10 +104,9 @@ def _automation():
 def _read(hwnd: int) -> ScreenText | None:
     uia, auto = _automation()
     window = auto.ElementFromHandle(hwnd)
-    kinds = auto.CreateOrCondition(
-        auto.CreatePropertyCondition(_CONTROL_TYPE, _EDIT),
-        auto.CreatePropertyCondition(_CONTROL_TYPE, _DOCUMENT),
-    )
+    kinds = auto.CreatePropertyCondition(_CONTROL_TYPE, _EDIT)
+    for kind in (_DOCUMENT, _TEXT):  # Text: that's what Windows Terminal uses
+        kinds = auto.CreateOrCondition(kinds, auto.CreatePropertyCondition(_CONTROL_TYPE, kind))
     for prop, value in ((_HAS_TEXT_PATTERN, True), (_IS_PASSWORD, False), (_IS_OFFSCREEN, False)):
         kinds = auto.CreateAndCondition(kinds, auto.CreatePropertyCondition(prop, value))
     found = window.FindAll(_DESCENDANTS, kinds)
@@ -123,6 +125,8 @@ def _read(hwnd: int) -> ScreenText | None:
     if elements and elements[0].CurrentHasKeyboardFocus and texts[0].strip():
         return ScreenText(texts[0], False)
     longest = max(texts, key=len, default="")
+    if not longest.strip():
+        st.log(f"no text found ({len(elements)} text element(s) in the window)")
     return ScreenText(longest, False) if longest.strip() else None
 
 
@@ -132,6 +136,7 @@ def _joined(pattern, method: str) -> str:
         if not ranges:
             return ""
         parts = [ranges.GetElement(i).GetText(MAX_CHARS + 1) or "" for i in range(ranges.Length)]
-    except Exception:  # many apps support only part of this
+    except Exception as exc:  # many apps support only part of this
+        st.log(f"{method} not supported there: {type(exc).__name__}")
         return ""
     return tidy("\n".join(parts))
