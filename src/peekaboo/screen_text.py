@@ -12,6 +12,7 @@ import threading
 from dataclasses import dataclass
 
 from . import settings as st
+from . import winapi
 
 MAX_CHARS = 6000
 TIMEOUT_SECONDS = 2.5
@@ -107,12 +108,21 @@ def _read(hwnd: int) -> ScreenText | None:
     kinds = auto.CreatePropertyCondition(_CONTROL_TYPE, _EDIT)
     for kind in (_DOCUMENT, _TEXT):  # Text: that's what Windows Terminal uses
         kinds = auto.CreateOrCondition(kinds, auto.CreatePropertyCondition(_CONTROL_TYPE, kind))
-    for prop, value in ((_HAS_TEXT_PATTERN, True), (_IS_PASSWORD, False), (_IS_OFFSCREEN, False)):
-        kinds = auto.CreateAndCondition(kinds, auto.CreatePropertyCondition(prop, value))
-    found = window.FindAll(_DESCENDANTS, kinds)
-    elements = [found.GetElement(i) for i in range(min(found.Length, MAX_ELEMENTS))]
-    # The one with the keyboard first; the rest in the window's own order.
-    elements.sort(key=lambda e: not e.CurrentHasKeyboardFocus)
+    readable = auto.CreateAndCondition(
+        auto.CreatePropertyCondition(_IS_PASSWORD, False),
+        auto.CreatePropertyCondition(_IS_OFFSCREEN, False),
+    )
+
+    def find(kind, has_text: bool):
+        wanted = auto.CreateAndCondition(auto.CreateAndCondition(kind, readable),
+                                         auto.CreatePropertyCondition(_HAS_TEXT_PATTERN, has_text))
+        found = window.FindAll(_DESCENDANTS, wanted)
+        elements = [found.GetElement(i) for i in range(min(found.Length, MAX_ELEMENTS))]
+        # The one with the keyboard first; the rest in the window's own order.
+        elements.sort(key=lambda e: not e.CurrentHasKeyboardFocus)
+        return elements
+
+    elements = find(kinds, True)
     patterns = [
         e.GetCurrentPattern(_TEXT_PATTERN).QueryInterface(uia.IUIAutomationTextPattern)
         for e in elements
@@ -121,6 +131,13 @@ def _read(hwnd: int) -> ScreenText | None:
         text = _joined(pattern, "GetSelection")
         if text.strip():
             return ScreenText(text, True)
+    # Older text boxes don't offer their text that way, but can be asked for the selection.
+    for box in find(auto.CreatePropertyCondition(_CONTROL_TYPE, _EDIT), False):
+        name = (box.CurrentClassName or "").upper()
+        if box.CurrentNativeWindowHandle and "EDIT" in name and "RICH" not in name:
+            text = tidy(winapi.edit_box_selection(box.CurrentNativeWindowHandle))
+            if text.strip():
+                return ScreenText(text, True)
     texts = [_joined(p, "GetVisibleRanges") for p in patterns]
     if elements and elements[0].CurrentHasKeyboardFocus and texts[0].strip():
         return ScreenText(texts[0], False)

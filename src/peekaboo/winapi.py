@@ -46,6 +46,11 @@ if IS_WINDOWS:
     _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
     _user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
     _user32.GetWindowLongW.restype = ctypes.c_long
+    _user32.SendMessageTimeoutW.argtypes = [
+        wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_size_t, wintypes.UINT,
+        wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    _user32.SendMessageTimeoutW.restype = ctypes.c_size_t
     _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 
     class _LASTINPUTINFO(ctypes.Structure):
@@ -75,6 +80,10 @@ _mutex_handle = None  # kept alive for the life of the process
 
 
 _GWL_EXSTYLE = -20
+_WM_GETTEXT = 0x000D
+_WM_GETTEXTLENGTH = 0x000E
+_EM_GETSEL = 0x00B0
+_SMTO_ABORTIFHUNG = 0x0002
 _WS_EX_TOPMOST = 0x8
 _WS_EX_TRANSPARENT = 0x20
 _WS_EX_LAYERED = 0x80000
@@ -261,6 +270,32 @@ def cursor_position() -> tuple[int, int] | None:
         return None
     point = wintypes.POINT()
     return (point.x, point.y) if _user32.GetCursorPos(ctypes.byref(point)) else None
+
+
+def edit_box_selection(hwnd: int) -> str:
+    """The selected text in a classic Windows text box, or "". Don't use it on password
+    boxes. Gives up quickly if the app doesn't answer."""
+    if not IS_WINDOWS:
+        return ""
+
+    def send(message: int, wparam, lparam) -> int | None:
+        answer = ctypes.c_size_t(0)
+        ok = _user32.SendMessageTimeoutW(
+            hwnd, message, wparam, lparam, _SMTO_ABORTIFHUNG, 500, ctypes.byref(answer))
+        return answer.value if ok else None
+
+    start, end = wintypes.DWORD(0), wintypes.DWORD(0)
+    if send(_EM_GETSEL, ctypes.addressof(start), ctypes.addressof(end)) is None:
+        return ""
+    length = send(_WM_GETTEXTLENGTH, 0, 0)
+    if not length or end.value <= start.value or end.value > length:
+        return ""
+    buf = ctypes.create_unicode_buffer(length + 1)
+    if not send(_WM_GETTEXT, length + 1, ctypes.addressof(buf)):
+        return ""
+    # Positions count UTF-16 units, as the buffer does.
+    raw = buf.value.encode("utf-16-le", "surrogatepass")
+    return raw[start.value * 2 : end.value * 2].decode("utf-16-le", "replace")
 
 
 def wait_for_screen_update() -> None:
