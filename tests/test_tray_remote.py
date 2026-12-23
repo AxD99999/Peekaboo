@@ -195,9 +195,13 @@ def make_app(env, monkeypatch):
 
 
 def menu_item(app, label):
-    for item in app.icon.menu.items:
-        if isinstance(item, FakeMenuItem) and item.label() == label:
-            return item
+    todo = list(app.icon.menu.items)
+    for item in todo:
+        if isinstance(item, FakeMenuItem):
+            if item.label() == label:
+                return item
+            if isinstance(item.action, FakeMenu):
+                todo.extend(item.action.items)
     raise AssertionError(f"no menu item {label!r}")
 
 
@@ -216,11 +220,12 @@ def test_off_on_fresh_install(env, monkeypatch):
     toggle = menu_item(app, "Remote access (Claude in the cloud)")
     assert not toggle.is_checked()
     assert not menu_item(app, "Connect Claude…").is_enabled()
-    for label in ("Copy connector address", "Remote looks…",
+    for label in ("Copy connector address", "Recent looks…",
                   "Disconnect all remote Claude sessions", "Remote setup guide"):
         assert menu_item(app, label).is_enabled()
     labels = [i.label() for i in app.icon.menu.items if isinstance(i, FakeMenuItem)]
-    assert labels.index("Remote access (Claude in the cloud)") > labels.index("Open peekaboo folder")
+    assert labels.index("Remote access (Claude in the cloud)") > labels.index("Settings…")
+    assert len(labels) <= 9
     assert labels[-1] == "Quit peekaboo"
 
 
@@ -352,9 +357,9 @@ def test_connect_claude_shows_code(env, monkeypatch):
 def test_remote_looks_and_disconnect(env, monkeypatch):
     seen = []
     app = make_app(env, monkeypatch)
-    monkeypatch.setattr(env.tray.dialogs, "show_remote_looks", lambda looks: seen.append(looks),
+    monkeypatch.setattr(env.tray.dialogs, "show_looks", lambda looks: seen.append(looks),
                         raising=False)
-    app.on_remote_looks()
+    app.on_recent_looks()
     assert seen == [[{"time": 1.0, "monitors": 2}]]
     app.turn_remote_on()
     app.on_disconnect_all()
@@ -430,12 +435,12 @@ def test_client_name_is_cleaned(env):
 def test_remote_look_lines_newest_first(env):
     from peekaboo import dialogs
 
-    lines = dialogs.remote_look_lines(
+    lines = dialogs.look_lines(
         [{"time": 1_700_000_000, "monitors": 1}, {"time": 1_800_000_000, "monitors": 2}, "junk"]
     )
     assert len(lines) == 2
-    assert lines[0].endswith("2 monitors") and lines[1].endswith("1 monitor")
-    assert dialogs.remote_look_lines([]) == []
+    assert lines[0].endswith("remote   2 pictures") and lines[1].endswith("remote   1 picture")
+    assert dialogs.look_lines([]) == []
 
 
 def test_long_message_goes_to_a_window(env, monkeypatch):
@@ -576,30 +581,73 @@ def test_remote_modules_are_imported_so_pyinstaller_sees_them():
         assert f"--hidden-import peekaboo.{name}" in tray_build
 
 
+def answer_settings(env, monkeypatch, *answers):
+    left = list(answers)
+    monkeypatch.setattr(env.tray.dialogs, "edit_settings", lambda current, version: left.pop(0))
+
+
 def test_look_notifications_can_be_turned_off(env, monkeypatch):
     app = make_app(env, monkeypatch)
-    item = menu_item(app, "Notify me when Claude looks")
-    assert item.is_checked()  # on for a fresh install
     app.turn_remote_on()
-    item.action()
-    assert not item.is_checked()
+    answer_settings(env, monkeypatch, ({"remote_notify_looks": False}, None),
+                    ({"remote_notify_looks": True}, None))
+    app.on_settings()
     assert st.load_settings()["remote_notify_looks"] is False  # remembered
     before = list(app.icon.notes)
     FakeServer.instances[-1].on_remote_look(1)
     assert app.icon.notes == before  # no message
     assert same_image(app.icon.icon, icons.make_icon("remote_looking", remote=True))  # still blinks
-    item.action()
-    assert item.is_checked()
+    app.on_settings()
     FakeServer.instances[-1].on_remote_look(1)
     assert app.icon.notes[-1] == "Claude looked at your screen remotely."
 
 
-def test_look_notification_setting_survives_restart(env, monkeypatch):
-    s = st.load_settings()
-    s["remote_notify_looks"] = False
-    st.save_settings(s)
+def test_settings_opens_hidden_apps_and_comes_back(env, monkeypatch):
     app = make_app(env, monkeypatch)
-    assert not menu_item(app, "Notify me when Claude looks").is_checked()
+    answer_settings(env, monkeypatch, ({"read_text": False}, "hidden_apps"), None)
+    monkeypatch.setattr(env.tray.dialogs, "edit_hidden_apps", lambda current, open_apps: ["bank.exe"])
+    app.on_settings()
+    saved = st.load_settings()
+    assert saved["hidden_apps"] == ["bank.exe"] and saved["read_text"] is False
+
+
+def test_changes_made_in_the_file_survive(env, monkeypatch):
+    app = make_app(env, monkeypatch)
+    st.save_settings({**st.load_settings(), "remote_port": 9000, "hidden_apps": ["bank.exe"]})
+    app.set_paused(True)
+    saved = st.load_settings()
+    assert saved["remote_port"] == 9000 and saved["hidden_apps"] == ["bank.exe"] and saved["paused"]
+    st.save_settings({**saved, "paused": False})
+    app._pick_up_edits()
+    assert app.settings["paused"] is False
+
+
+def test_unreadable_file_never_unhides(env, monkeypatch):
+    st.save_settings({"hidden_apps": ["bank.exe"]})
+    app = make_app(env, monkeypatch)
+    (st.data_dir() / "settings.json").write_text("{oops", encoding="utf-8")
+    app._pick_up_edits()
+    app.set_paused(False)
+    assert st.load_settings()["hidden_apps"] == ["bank.exe"]
+
+
+def test_damaged_file_at_start_means_paused(env, monkeypatch):
+    (st.data_dir() / "settings.json").write_text("{oops", encoding="utf-8")
+    app = make_app(env, monkeypatch)
+    assert app.settings["paused"] and st.load_settings()["paused"]
+
+
+def test_preview_shows_the_look_and_sends_nothing(env, monkeypatch):
+    app = make_app(env, monkeypatch)
+    monkeypatch.setattr(env.tray, "PREVIEW_DELAY_SECONDS", 0)
+    shot = env.tray.capture.Shot("Monitor 1", (10, 10), (10, 10), 0, b"x", "png")
+    monkeypatch.setattr(env.tray.capture, "take", lambda want, s: env.tray.capture.Look([shot]))
+    shown = []
+    monkeypatch.setattr(env.tray.dialogs, "show_preview", lambda parts, heading: shown.append((parts, heading)))
+    app.set_paused(True)
+    app.on_preview()
+    assert len(shown[0][0]) == 3 and "paused" in shown[0][1]
+    assert st.last_capture_time() == 0 and st.recent_looks() == []
 
 
 class _FakeUpdater(types.ModuleType):

@@ -40,6 +40,14 @@ if IS_WINDOWS:
     _kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
     _kernel32.CreateMutexW.restype = wintypes.HANDLE
 
+    _user32.IsZoomed.argtypes = [wintypes.HWND]
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+    _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.GetWindowLongW.restype = ctypes.c_long
+    _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+
     class _LASTINPUTINFO(ctypes.Structure):
         _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
 
@@ -66,12 +74,48 @@ _UOI_NAME = 2
 _mutex_handle = None  # kept alive for the life of the process
 
 
+_GWL_EXSTYLE = -20
+_WS_EX_TOPMOST = 0x8
+_WS_EX_TRANSPARENT = 0x20
+_WS_EX_LAYERED = 0x80000
+
+# Apps whose main windows are known to be solid, so whatever is behind them can't be seen.
+# Windows has no reliable way to ask that (some see-through windows, such as terminals,
+# don't say so), which is why this is a list of known apps and not a guess. An app that
+# isn't here only means a hidden app behind it is still blacked out in full.
+SOLID_EXES = {
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe",
+    "claude.exe", "code.exe", "cursor.exe", "devenv.exe", "idea64.exe", "pycharm64.exe",
+    "webstorm64.exe", "rider64.exe", "winword.exe", "excel.exe", "powerpnt.exe",
+    "outlook.exe", "olk.exe", "onenote.exe", "acrobat.exe", "acrord32.exe", "slack.exe",
+    "ms-teams.exe", "discord.exe", "notion.exe", "obsidian.exe", "figma.exe", "zoom.exe",
+    "spotify.exe", "notepad++.exe", "soffice.bin",
+}
+_CORNER = 12  # Windows 11 rounds window corners: what's behind shows there
+
+
 @dataclass
 class Window:
     hwnd: int
     exe: str  # lower-case file name, e.g. "telegram.exe"
     title: str
     rect: tuple[int, int, int, int]  # left, top, right, bottom in physical pixels
+    see_through: bool = False  # Windows says it may be transparent
+    topmost: bool = False
+    maximized: bool = False
+    is_desktop: bool = False  # the desktop itself (wallpaper and icons)
+
+    @property
+    def solid(self) -> bool:
+        return bool(self.title) and not self.see_through and self.exe in SOLID_EXES
+
+    @property
+    def solid_rect(self) -> tuple[int, int, int, int]:
+        """The part certain to cover what's behind: without the edge, unless maximized."""
+        if self.maximized:
+            return self.rect
+        l, t, r, b = self.rect
+        return l + _CORNER, t + _CORNER, r - _CORNER, b - _CORNER
 
 
 def set_dpi_aware() -> None:
@@ -201,12 +245,40 @@ def _title(hwnd: int) -> str:
     return buf.value
 
 
+def _class_name(hwnd: int) -> str:
+    buf = ctypes.create_unicode_buffer(256)
+    _user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
+def foreground_window() -> int:
+    """The active window's handle, or 0."""
+    return int(_user32.GetForegroundWindow() or 0) if IS_WINDOWS else 0
+
+
+def cursor_position() -> tuple[int, int] | None:
+    if not IS_WINDOWS:
+        return None
+    point = wintypes.POINT()
+    return (point.x, point.y) if _user32.GetCursorPos(ctypes.byref(point)) else None
+
+
+def wait_for_screen_update() -> None:
+    """Wait until what's on the screen matches the window positions Windows reports."""
+    if IS_WINDOWS and _dwmapi is not None:
+        for _ in range(2):
+            _dwmapi.DwmFlush()
+
+
 def list_windows() -> list[Window]:
-    """Every visible, on-screen top-level window (including untitled pop-ups and menus)."""
+    """Every visible, on-screen top-level window (including untitled pop-ups and menus),
+    front to back. Raises if Windows can't list them all: a missed window could be one
+    the person hides."""
     if not IS_WINDOWS:
         return []
     windows: list[Window] = []
     cache: dict[int, str] = {}
+    errors: list[Exception] = []
 
     def callback(hwnd, _lparam):
         try:
@@ -217,21 +289,22 @@ def list_windows() -> list[Window]:
                 return True
             pid = wintypes.DWORD(0)
             _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            windows.append(Window(int(hwnd), _process_exe(pid.value, cache), _title(hwnd), rect))
-        except Exception:  # never let one odd window break the screenshot
-            pass
+            style = _user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
+            windows.append(Window(
+                int(hwnd), _process_exe(pid.value, cache), _title(hwnd), rect,
+                see_through=bool(style & (_WS_EX_LAYERED | _WS_EX_TRANSPARENT)),
+                topmost=bool(style & _WS_EX_TOPMOST),
+                maximized=bool(_user32.IsZoomed(hwnd)),
+                is_desktop=_class_name(hwnd) in ("Progman", "WorkerW"),
+            ))
+        except Exception as exc:
+            errors.append(exc)
         return True
 
     proc = _EnumWindowsProc(callback)
-    _user32.EnumWindows(proc, 0)
+    if not _user32.EnumWindows(proc, 0) or errors:
+        raise OSError(f"Windows couldn't list the open windows ({errors[:1]})")
     return windows
-
-
-def window_rects_for_apps(apps: list[str]) -> list[tuple[int, int, int, int]]:
-    wanted = {a.lower() for a in apps}
-    if not wanted:
-        return []
-    return [w.rect for w in list_windows() if w.exe in wanted]
 
 
 OWN_EXES = {"peekaboo.exe", "peekaboo-mcp.exe"}

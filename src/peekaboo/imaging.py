@@ -23,6 +23,31 @@ def rects_for_monitor(rects: Iterable[Rect], monitor: Mapping[str, int]) -> list
     return out
 
 
+def intersect(a: Rect, b: Rect) -> Rect | None:
+    l, t, r, b_ = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+    return (l, t, r, b_) if r > l and b_ > t else None
+
+
+def area(rect: Rect) -> int:
+    return max(0, rect[2] - rect[0]) * max(0, rect[3] - rect[1])
+
+
+def subtract(rects: Iterable[Rect], cover: Rect) -> list[Rect]:
+    """What's left of rects once cover is laid over them, as smaller rectangles."""
+    out: list[Rect] = []
+    for rect in rects:
+        cut = intersect(rect, cover)
+        if cut is None:
+            out.append(rect)
+            continue
+        l, t, r, b = rect
+        cl, ct, cr, cb = cut
+        for part in ((l, t, r, ct), (l, cb, r, b), (l, ct, cl, cb), (cr, ct, r, cb)):
+            if part[2] > part[0] and part[3] > part[1]:
+                out.append(part)
+    return out
+
+
 def black_out(img: Image.Image, rects: Iterable[Rect]) -> int:
     """Paint each rectangle solid black. Returns how many were painted."""
     draw = ImageDraw.Draw(img)

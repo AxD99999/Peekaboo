@@ -863,11 +863,11 @@ _PAGE_HEADERS = {
 
 EXPIRED_TITLE = "This sign-in has expired"
 EXPIRED_TEXT = "Go back to Claude and click Connect again."
-HOW_TO_TEXT = "Open the peekaboo icon by your clock and choose Connect Claude… to see the code."
+HOW_TO_TEXT = "Open the peekaboo icon by your clock and choose Remote options, then Connect Claude… to see the code."
 # One answer for "wrong code" and "no code showing", so a stranger learns nothing.
 WRONG_CODE_TEXT = (
     "That code isn't right, or it has run out. Check the code on your PC and try again. "
-    "To see a new code, open the peekaboo icon by your clock and choose Connect Claude…."
+    "To see a new code, open the peekaboo icon by your clock and choose Remote options, then Connect Claude…."
 )
 TOO_MANY_TITLE = "Too many wrong tries"
 TOO_MANY_TEXT = "That sign-in was cancelled. Go back to Claude and click Connect again."

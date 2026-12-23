@@ -24,9 +24,10 @@ New keys, all cleaned in `_clean`:
 | `remote_port` | `8765` | local web server port (1024..65535) |
 | `remote_public_url` | `""` | typed public address; empty means ask Tailscale |
 | `remote_idle_minutes` | `10` | remote looks only if keyboard/mouse used this recently |
+| `remote_when_away` | `False` | skip the idle check (a locked PC, or one we can't tell about, is still refused) |
 | `remote_max_looks_per_minute` | `10` | rate limit |
 
-`mcp_server.build_response(monitor, take=capture.take, record=True)` — pass
+`mcp_server.build_response(monitor, take=None, record=True, area=None, window="")` — pass
 `record=False` for remote looks so the local amber blink isn't triggered.
 
 ## remote_guard.py (+ winapi additions)
@@ -100,7 +101,7 @@ class RemoteServer:
 ```
 
 MCP endpoint `/mcp`, Streamable HTTP, `stateless_http=True`, `json_response=True`, one tool
-`look_at_screen` (same arguments as local). The tool asks `remote_guard.check_remote_look`
+`look_at_screen` (same arguments as local: `monitor`, `area`, `window`). The tool asks `remote_guard.check_remote_look`
 first, then `build_response(monitor, record=False)`; when pictures came back it calls
 `remote_guard.record_remote_look` and `on_remote_look(number_of_monitors)`.
 
@@ -117,11 +118,11 @@ def stop_funnel(port: int) -> tuple[bool, str]
 
 ## Tray (tray.py, icons.py, dialogs.py)
 
-- Menu: **Remote access: on/off** (separate from pause), **Copy connector address**,
-  **Connect Claude…** (shows the pairing code), **Remote looks…**, **Disconnect all remote
+- Menu: **Remote access** (separate from pause), and under **Remote options**: **Connect
+  Claude…** (shows the pairing code), **Copy connector address**, **Disconnect all remote
   Claude sessions**, **Remote setup guide**.
 - Icon: badge (small globe) while remote is on; red blink for a remote look (amber stays
   for local looks); Windows notification "Claude looked at your screen remotely."
 - `dialogs.ask_allow(client_name: str, timeout: float = 120) -> bool`,
   `dialogs.show_pairing_code(code: str, minutes: int = 5) -> None`,
-  `dialogs.show_remote_looks(looks: list[dict]) -> None`.
+  `dialogs.show_looks(looks: list[dict]) -> None`.

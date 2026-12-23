@@ -36,7 +36,7 @@ internet) gets turned on in Part 2, step 2.
      link, sign in if asked, and click to approve. Then come back, click **Remote access**
      again to turn it off, and once more to turn it on.
    - When it works, the eye icon gets a small globe badge.
-3. Right-click the eye icon again and click **Copy connector address**. The address is now
+3. Right-click the eye icon again and click **Remote options**, then **Copy connector address**. The address is now
    copied, ready to paste. It looks like `https://your-pc.your-name.ts.net/mcp`.
 
 ### Part 3: Claude
@@ -48,7 +48,7 @@ internet) gets turned on in Part 2, step 2.
    (Ctrl + V). Leave any advanced settings as they are. Click **Add**.
 5. Find peekaboo in the list of connectors and click **Connect**. A peekaboo sign-in page
    opens in your browser and asks for a code.
-6. On the PC, right-click the eye icon and click **Connect Claude…**. A small window shows
+6. On the PC, right-click the eye icon and click **Remote options**, then **Connect Claude…**. A small window shows
    a 6-digit code. It works for 5 minutes.
 7. Type that code into the sign-in page and click the button to continue.
 8. A peekaboo window pops up **on the PC** asking if Claude may connect. Click **Allow**.
@@ -59,8 +59,8 @@ internet) gets turned on in Part 2, step 2.
 1. Start a new chat in Claude (or in Claude Duet) and ask: **"What's on my screen right now?"**
 2. The first time, Claude may ask permission to use **Look at screen**. Allow it.
 3. The eye icon blinks red and a small Windows notification says Claude looked at your
-   screen remotely. Don't want that message each time? Right-click the eye icon and click
-   **Notify me when Claude looks** to remove its tick (see Safety below).
+   screen remotely. Don't want that message each time? Remove the
+   tick from **Notify me when Claude looks remotely** in **Settings…** (see Safety below).
 
 ## Safety
 
@@ -70,14 +70,15 @@ internet) gets turned on in Part 2, step 2.
   neither local nor remote Claude can see your screen.
 - **Hidden apps stay blacked out** for remote looks, exactly like local ones.
 - **Only when you're around.** No remote looks while the PC is locked, or when the
-  keyboard and mouse haven't been used for 10 minutes. Claude gets a short message saying
+  keyboard and mouse haven't been used for 10 minutes. You can change the minutes, or allow
+  looks while you're away, in **Settings…**. A locked PC is never shown. Claude gets a short message saying
   why instead.
-- **You always know.** Each remote look makes the eye icon blink red, and **Remote looks…**
+- **You always know.** Each remote look makes the eye icon blink red, and **Recent looks…**
   in the menu lists the recent ones (they're also in `peekaboo.log`). A Windows
   notification pops up on each look too, unless you remove the tick from **Notify me when
-  Claude looks** in the menu. That tick is on for a new install, and peekaboo remembers
+  Claude looks remotely** in **Settings…**. That tick is on for a new install, and peekaboo remembers
   your choice. Turning it off only stops the pop-up: the blink and the record stay.
-- **Throw everyone out.** **Disconnect all remote Claude sessions** in the menu signs out
+- **Throw everyone out.** **Disconnect all remote Claude sessions** under **Remote options** signs out
   every connected Claude at once. To use it again, click **Connect** in Claude and enter a
   new code.
 - **Turn it off when you don't need it.** Click **Remote access (Claude in the cloud)**
@@ -98,5 +99,5 @@ internet) gets turned on in Part 2, step 2.
   **Connect Claude…** for a new one.
 - **Claude says the screen can't be seen right now**: peekaboo may be paused, the PC may
   be locked, or it hasn't been used for 10 minutes. Move the mouse and try again.
-- **Still stuck**: right-click the eye icon, click **Open peekaboo folder**, and look at
+- **Still stuck**: right-click the eye icon, click **Settings…**, then **Open peekaboo folder**, and look at
   `peekaboo.log`.

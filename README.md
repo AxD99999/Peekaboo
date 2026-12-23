@@ -5,7 +5,10 @@ peekaboo lets Claude look at your Windows screen when you ask. Ask something lik
 a screenshot by itself and answers.
 
 - It only looks when Claude decides your question needs it. It never watches all the time.
-- It sees every monitor, one picture each.
+- It sees the window you're in, sharp enough to read, plus a small overview of each monitor.
+  It can look closer at any part by itself.
+- Where the app allows it, it also gets the exact text you've selected, or the text in view.
+  Password boxes are never read, and you can turn this off in **Settings…**.
 - **Pause anytime** with **Ctrl + Alt + P**, or by clicking the eye icon by the clock.
 - **Hidden apps:** pick apps whose windows get blacked out before Claude sees anything.
 - Free: it works on your normal Claude plan, with no API key.
@@ -41,16 +44,16 @@ In Claude Code, peekaboo shows up as the `peekaboo` tool once you start a new se
 Right-click the eye icon by the clock (it may be under the little ^ arrow):
 
 - **Pause / Resume screen sharing** (a left click does the same)
-- **Change shortcut…**: press a new key combination and click Save
-- **Hidden apps…**: choose apps to black out
-- **Connect to Claude again**: if Claude stops seeing peekaboo, click this, then fully quit
-  and reopen Claude
-- **Open peekaboo folder**: settings and a log file for troubleshooting
+- **What Claude sees…**: shows exactly what a look would send right now, without sending it.
+  Good for checking your hidden apps.
+- **Recent looks…**: when Claude looked, on this PC or remotely. The pictures aren't saved.
+- **Settings…**: hidden apps, the pause shortcut, whether to send text, remote options, and
+  **Connect to Claude again** (use it if Claude stops seeing peekaboo, then fully quit and
+  reopen Claude)
+- **Remote access** and **Remote options**: see below
 - **Check for updates…**: looks for a newer peekaboo. If there is one, it asks first,
   then downloads it, checks it against its SHA-256 checksum and installs it. peekaboo
   closes for a moment and starts again. Nothing is downloaded or installed without your click.
-- **Notify me when Claude looks**: a Windows notification on each remote look (on by
-  default; click to turn off). Looks are still logged and the icon still blinks.
 - **Quit peekaboo**: while it's closed, Claude can't see your screen at all
 
 ## Remote access
@@ -65,6 +68,9 @@ Step-by-step guide: [docs/remote-setup.md](docs/remote-setup.md).
 ## Good to know
 
 - If the eye icon isn't running, Claude can't take screenshots. That's on purpose.
+- A hidden app is covered while its window is open. Small previews that Windows itself draws
+  (Alt + Tab, or pointing at the taskbar) aren't covered.
+- If a hidden window is moving, Claude gets no picture at all until it holds still.
 - Some apps from the Microsoft Store (like Photos) all run under one name,
   `applicationframehost.exe`, so hiding one of them hides all of them.
 - Uninstall from **Settings > Apps > Installed apps > peekaboo**. That also disconnects it

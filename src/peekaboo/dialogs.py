@@ -1,5 +1,5 @@
-"""The small peekaboo windows: the pause shortcut, hidden apps, and remote access
-(the Allow question, the pairing code and the list of remote looks).
+"""The small peekaboo windows: settings, the pause shortcut, hidden apps, what Claude sees,
+recent looks, and remote access (the Allow question and the pairing code).
 
 Tk must only ever be used from one thread. So one dedicated thread (``UiThread``) owns a
 hidden Tk root, and every window is a Toplevel created on that thread. Other threads hand
@@ -13,6 +13,8 @@ and returns the result. Call them from any thread except the Tk thread itself.
 
 from __future__ import annotations
 
+import base64
+import io
 import queue
 import threading
 import time
@@ -433,7 +435,7 @@ def _build_pairing_code(root, finish, code: str, minutes: int) -> None:
 
     def ran_out():
         shown.set("------")
-        left.set("This code has run out. For a new one, click Connect Claude… in the peekaboo menu.")
+        left.set("This code has run out. For a new one, click Connect Claude… again (under Remote options).")
 
     ttk.Button(frame, text="Close", command=lambda: close(None)).grid(sticky="e", **PAD)
     win.bind("<Escape>", lambda *_: close(None))
@@ -454,41 +456,43 @@ def _look_time(look: dict) -> float:
         return 0.0
 
 
-def format_remote_look(look: dict) -> str:
-    """One line for the remote looks list, in local time, like '18 Dec 2026, 14:05:09   2 monitors'."""
+def format_look(look: dict) -> str:
+    """One line for the list, like '18 Dec 2026, 14:05:09   remote   2 pictures'."""
     stamp = _look_time(look)
     try:
         when = datetime.fromtimestamp(stamp).strftime("%d %b %Y, %H:%M:%S") if stamp else "unknown time"
     except (OverflowError, OSError, ValueError):
         when = "unknown time"
     try:
-        count = int(look.get("monitors", 0))
+        # Remote looks keep their number of pictures under the older name "monitors".
+        count = int(look.get("pictures", look.get("monitors", 0)))
     except (TypeError, ValueError):
         count = 0
-    monitors = "1 monitor" if count == 1 else f"{count} monitors"
-    return f"{when}   {monitors}"
+    line = f"{when}   {'remote' if 'monitors' in look else 'this PC'}"
+    if isinstance(look.get("what"), str):
+        line += f"   {clean_client_name(look['what'])}"
+    return line + ("   1 picture" if count == 1 else f"   {count} pictures")
 
 
-def remote_look_lines(looks: list[dict]) -> list[str]:
+def look_lines(looks: list[dict]) -> list[str]:
     """Lines for the list, newest first."""
     good = [look for look in looks or [] if isinstance(look, dict)]
-    return [format_remote_look(look) for look in sorted(good, key=_look_time, reverse=True)]
+    return [format_look(look) for look in sorted(good, key=_look_time, reverse=True)]
 
 
-def _build_remote_looks(root, finish, looks: list[dict]) -> None:
-    win = _window(root, "peekaboo: remote looks")
+def _build_looks(root, finish, looks: list[dict]) -> None:
+    win = _window(root, "peekaboo: recent looks")
     close = _closer(win, finish)
-    lines = remote_look_lines(looks)
+    lines = look_lines(looks)
 
     frame = ttk.Frame(win, padding=10)
     frame.grid()
     if not lines:
-        ttk.Label(frame, text="Claude hasn't looked remotely yet.", font=("Segoe UI", 11)).grid(**PAD)
+        ttk.Label(frame, text="Claude hasn't looked yet.", font=("Segoe UI", 11)).grid(**PAD)
     else:
-        ttk.Label(
-            frame, text="When Claude looked at your screen from the cloud (newest first):"
-        ).grid(sticky="w", **PAD)
-        box = tk.Listbox(frame, width=44, height=min(15, max(3, len(lines))), activestyle="none")
+        ttk.Label(frame, text="When Claude looked at your screen (newest first). "
+                  "The pictures themselves are never saved.").grid(sticky="w", **PAD)
+        box = tk.Listbox(frame, width=66, height=min(18, max(3, len(lines))), activestyle="none")
         for line in lines:
             box.insert("end", line)
         box.grid(**PAD)
@@ -497,6 +501,130 @@ def _build_remote_looks(root, finish, looks: list[dict]) -> None:
     win.protocol("WM_DELETE_WINDOW", lambda: close(None))
 
 
-def show_remote_looks(looks: list[dict]) -> None:
-    """Show when Claude last looked remotely, newest first, until closed."""
-    _wait(_ui.open(lambda root, finish: _build_remote_looks(root, finish, looks)))
+def show_looks(looks: list[dict]) -> None:
+    """Show when Claude last looked, newest first, until closed."""
+    _wait(_ui.open(lambda root, finish: _build_looks(root, finish, looks)))
+
+
+# ----- what Claude sees -----
+
+PREVIEW_SIZE = (900, 520)
+
+
+def preview_pages(parts: list[Any]) -> list[tuple[str, bytes | None]]:
+    """Group a look's texts and pictures into pages: (text, PNG picture or None)."""
+    from PIL import Image
+
+    pages: list[tuple[str, bytes | None]] = []
+    texts: list[str] = []
+    for part in parts:
+        if isinstance(part, str):
+            texts.append(part)
+            continue
+        with Image.open(io.BytesIO(part.data)) as img:
+            img = img.convert("RGB")
+            img.thumbnail(PREVIEW_SIZE)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+        pages.append(("\n".join(texts), buf.getvalue()))
+        texts = []
+    if texts:
+        pages.append(("\n".join(texts), None))
+    return pages
+
+
+def _build_preview(root, finish, pages: list[tuple[str, bytes | None]], heading: str) -> None:
+    win = _window(root, "peekaboo: what Claude sees")
+    close = _closer(win, finish)
+    frame = ttk.Frame(win, padding=10)
+    frame.grid()
+    ttk.Label(frame, text=heading, wraplength=PREVIEW_SIZE[0]).grid(sticky="w", **PAD)
+    book = ttk.Notebook(frame)
+    book.grid(**PAD)
+    win.pictures = []  # Tk drops pictures nobody holds on to
+    for number, (text, png) in enumerate(pages, 1):
+        page = ttk.Frame(book, padding=6)
+        book.add(page, text=f"Picture {number}" if png else "Text")
+        if png:
+            picture = tk.PhotoImage(master=win, data=base64.b64encode(png))
+            win.pictures.append(picture)
+            ttk.Label(page, image=picture).grid(pady=(0, 6))
+        box = tk.Text(page, width=110, height=5 if png else 26, wrap="word", font=("Segoe UI", 9))
+        box.insert("1.0", text)
+        box.configure(state="disabled")
+        box.grid(sticky="w")
+    ttk.Button(frame, text="Close", command=lambda: close(None)).grid(sticky="e", **PAD)
+    win.bind("<Escape>", lambda *_: close(None))
+    win.protocol("WM_DELETE_WINDOW", lambda: close(None))
+
+
+def show_preview(parts: list[Any], heading: str) -> None:
+    """Show exactly what one look sends to Claude, until closed."""
+    pages = preview_pages(parts)
+    _wait(_ui.open(lambda root, finish: _build_preview(root, finish, pages, heading)))
+
+
+# ----- settings -----
+
+
+def _build_settings(root, finish, current: dict[str, Any], version: str) -> None:
+    win = _window(root, f"peekaboo {version}: settings")
+    close = _closer(win, finish)
+    frame = ttk.Frame(win, padding=14)
+    frame.grid()
+
+    def tick(key: str, text: str):
+        value = tk.BooleanVar(master=win, value=current[key])
+        ttk.Checkbutton(frame, text=text, variable=value).grid(sticky="w", **PAD)
+        return value
+
+    def heading(text: str):
+        ttk.Label(frame, text=text, font=("Segoe UI", 10, "bold")).grid(sticky="w", padx=12, pady=(12, 2))
+
+    def row(*buttons):
+        line = ttk.Frame(frame)
+        line.grid(sticky="w", **PAD)
+        for column, (text, then) in enumerate(buttons):
+            ttk.Button(line, text=text, command=lambda then=then: done(then)).grid(
+                row=0, column=column, padx=(0, 8))
+
+    heading("Privacy")
+    count = len(current["hidden_apps"])
+    row((f"Hidden apps ({count})…", "hidden_apps"),
+        (f"Pause shortcut: {hotkeys.pretty(current['hotkey'])}…", "shortcut"))
+    ticks = {"read_text": tick(
+        "read_text", "Also send the text that's selected or in view, so Claude reads it exactly")}
+
+    heading("Remote access")
+    ticks["remote_notify_looks"] = tick("remote_notify_looks", "Notify me when Claude looks remotely")
+    ticks["remote_when_away"] = tick(
+        "remote_when_away", "Let Claude look while I'm away (never while the PC is locked)")
+    line = ttk.Frame(frame)
+    line.grid(sticky="w", **PAD)
+    minutes = tk.StringVar(master=win, value=str(current["remote_idle_minutes"]))
+    ttk.Label(line, text="Otherwise, I'm away after this many minutes without mouse or keyboard:").grid(row=0, column=0)
+    ttk.Spinbox(line, from_=1, to=1440, width=6, textvariable=minutes).grid(row=0, column=1, padx=6)
+
+    heading("Troubleshooting")
+    row(("Connect to Claude again", "reconnect"), ("Open peekaboo folder", "folder"))
+
+    def done(then: str | None = None):
+        changes: dict[str, Any] = {key: bool(value.get()) for key, value in ticks.items()}
+        try:
+            changes["remote_idle_minutes"] = max(1, min(1440, int(minutes.get())))
+        except ValueError:
+            pass  # not a number: keep the old one
+        close((changes, then))
+
+    buttons = ttk.Frame(frame)
+    buttons.grid(sticky="e", **PAD)
+    ttk.Button(buttons, text="Save", command=done).grid(row=0, column=0, padx=4)
+    ttk.Button(buttons, text="Cancel", command=lambda: close(None)).grid(row=0, column=1, padx=4)
+    win.bind("<Escape>", lambda *_: close(None))
+    win.protocol("WM_DELETE_WINDOW", lambda: close(None))
+
+
+def edit_settings(current: dict[str, Any], version: str) -> tuple[dict[str, Any], str | None] | None:
+    """(changed settings, the button clicked: "hidden_apps", "shortcut", "reconnect",
+    "folder" or None for Save), or None if cancelled."""
+    return _wait(_ui.open(lambda root, finish: _build_settings(root, finish, current, version)))

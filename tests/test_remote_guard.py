@@ -274,7 +274,7 @@ def test_record_and_read_looks():
     assert looks[1]["client"] == "Claude"
     assert rg.last_remote_look_time() == looks[0]["time"] > 0
     log = (st.data_dir() / "peekaboo.log").read_text(encoding="utf-8")
-    assert "remote look: 2 monitor(s)" in log
+    assert "remote look: 2 picture(s)" in log
 
 
 def test_look_log_trimmed():
@@ -295,3 +295,14 @@ def test_bad_look_file_never_crashes(content, ready):
     assert rg.check_remote_look(ANTHROPIC_IP) is None
     rg.record_remote_look(1)
     assert len(rg.recent_remote_looks()) == 1
+
+
+def test_away_setting_skips_idle_but_never_the_lock(monkeypatch):
+    st.write_heartbeat()
+    st.save_settings({"remote_enabled": True, "remote_when_away": True})
+    monkeypatch.setattr(winapi, "seconds_since_last_input", lambda: 99999.0)
+    monkeypatch.setattr(winapi, "is_workstation_locked", lambda: False)
+    assert rg.check_remote_look(ANTHROPIC_IP) is None
+    for locked in (True, None):
+        monkeypatch.setattr(winapi, "is_workstation_locked", lambda locked=locked: locked)
+        assert rg.check_remote_look(ANTHROPIC_IP) == rg.LOCKED_MESSAGE

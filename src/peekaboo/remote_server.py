@@ -18,7 +18,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Any
 from urllib.parse import urlsplit
 
 import anyio
@@ -27,7 +27,6 @@ from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, Re
 from mcp.server.fastmcp import Context, FastMCP, Image
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
-from pydantic import Field
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
 from starlette.responses import PlainTextResponse
@@ -45,7 +44,8 @@ STOP_TIMEOUT_SECONDS = 5.0
 REMOTE_TOOL_DESCRIPTION = (
     mcp_server.TOOL_DESCRIPTION
     + "\n\nThis is a remote connection: a look also needs the user's PC to be unlocked and "
-    "used in the last few minutes; otherwise the tool says why it couldn't look."
+    "(unless they allow looks while away) used in the last few minutes; otherwise the tool "
+    "says why it couldn't look."
 )
 
 
@@ -285,29 +285,26 @@ class RemoteServer:
     def _make_tool(self) -> Callable[..., Any]:
         async def look_at_screen(
             ctx: Context,
-            monitor: Annotated[
-                int,
-                Field(
-                    description="0 (the default) for every monitor. 1, 2, ... for just that "
-                    "monitor, for example to look again at one screen.",
-                    ge=0,
-                    le=16,
-                ),
-            ] = 0,
+            monitor: mcp_server.Monitor = 0,
+            area: mcp_server.Area = None,
+            window: mcp_server.WindowTitle = "",
         ) -> Any:
             request = _http_request(ctx)
             headers = getattr(request, "headers", None) or {}
             ip = remote_guard.client_ip_from_headers(headers)
             client = self.auth.client_name(_client_id(request))
-            return await anyio.to_thread.run_sync(self._look, monitor, ip, client)
+            return await anyio.to_thread.run_sync(self._look, monitor, ip, client, area, window)
 
         return look_at_screen
 
-    def _look(self, monitor: int, ip: str | None, client: str) -> Any:
+    def _look(
+        self, monitor: int, ip: str | None, client: str,
+        area: list[float] | None = None, window: str = "",
+    ) -> Any:
         refusal = remote_guard.check_remote_look(ip)
         if refusal:
             return refusal
-        result = mcp_server.build_response(monitor, record=False)
+        result = mcp_server.build_response(monitor, record=False, area=area, window=window)
         if isinstance(result, list):
             count = sum(1 for part in result if isinstance(part, Image))
             try:

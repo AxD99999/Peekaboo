@@ -20,12 +20,13 @@ ANTHROPIC_IP = {"X-Forwarded-For": "160.79.104.10"}
 MCP_HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 
 
-def fake_take(monitor, settings):
+def fake_take(want, settings):
     shots = [
-        capture.Shot(1, True, (2560, 1440), (1568, 882), 0, b"\x89PNG fake", "png"),
-        capture.Shot(2, False, (1920, 1080), (1568, 882), 0, b"\xff\xd8 fake", "jpeg"),
+        capture.Shot("Monitor 1", (2560, 1440), (1568, 882), 0, b"\x89PNG fake", "png"),
+        capture.Shot("Monitor 2", (1920, 1080), (1568, 882), 1, b"\xff\xd8 fake", "jpeg"),
     ]
-    return shots if monitor == 0 else [shots[monitor - 1]]
+    return capture.Look(shots if want.monitor == 0 else [shots[want.monitor - 1]],
+                        ["The user has 2 monitor(s)."])
 
 
 class Allow:
@@ -45,9 +46,9 @@ def looks(monkeypatch):
     original = mcp_server.build_response
     calls = {"records": [], "build": []}
 
-    def build(monitor=0, take=None, record=True):
+    def build(monitor=0, take=None, record=True, area=None, window=""):
         calls["build"].append(record)
-        return original(monitor, fake_take, record)
+        return original(monitor, fake_take, record, area, window)
 
     monkeypatch.setattr(mcp_server, "build_response", build)
     monkeypatch.setattr(remote_guard, "check_remote_look", lambda ip, now=None: None)

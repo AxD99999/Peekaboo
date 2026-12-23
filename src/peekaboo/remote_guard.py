@@ -150,11 +150,14 @@ def check_remote_look(client_ip: str | None, now: float | None = None) -> str | 
         return _refuse("paused", PAUSED_MESSAGE)
     if not st.tray_is_running():
         return _refuse("tray app not running", NOT_RUNNING_MESSAGE)
-    if winapi.is_workstation_locked() is True:
+    away_ok = settings["remote_when_away"]
+    locked = winapi.is_workstation_locked()
+    # Nobody may be there to notice, so while away "can't tell" counts as locked too.
+    if locked is True or (away_ok and locked is None):
         return _refuse("PC locked", LOCKED_MESSAGE)
     idle_minutes = int(settings["remote_idle_minutes"])
     idle = winapi.seconds_since_last_input()
-    if idle is not None and idle > idle_minutes * 60:
+    if not away_ok and idle is not None and idle > idle_minutes * 60:
         return _refuse(
             f"PC idle for {int(idle)} s", IDLE_MESSAGE.format(minutes=_minutes(idle_minutes))
         )
@@ -209,7 +212,7 @@ def _look_times() -> list[float]:
 
 
 def record_remote_look(monitors: int, client: str = "Claude") -> None:
-    """Append {"time", "monitors", "client"} to remote_looks.json (keep the last 50)."""
+    """Append {"time", "monitors" (pictures sent), "client"} to remote_looks.json (keep the last 50)."""
     entry = {"time": time.time(), "monitors": int(monitors), "client": str(client)}
     with _lock:
         if _reservations:  # this look's slot is now in the file instead
@@ -220,7 +223,7 @@ def record_remote_look(monitors: int, client: str = "Claude") -> None:
             st.write_json_atomic(st.data_dir() / LOOKS_FILE, looks[-LOOKS_KEPT:])
         except OSError as exc:
             st.log(f"could not save remote look: {exc}")
-    st.log(f"remote look: {int(monitors)} monitor(s)")
+    st.log(f"remote look: {int(monitors)} picture(s)")
 
 
 def recent_remote_looks(limit: int = 20) -> list[dict[str, Any]]:

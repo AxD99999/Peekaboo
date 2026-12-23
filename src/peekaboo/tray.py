@@ -17,21 +17,22 @@ from urllib.parse import urlsplit
 import pystray
 from pynput import keyboard
 
-from . import __version__, claude_setup, dialogs, hotkeys, icons, winapi
+from . import __version__, capture, claude_setup, dialogs, hotkeys, icons, winapi
 from . import settings as st
 
 MUTEX_NAME = "Local\\peekaboo-tray"
 FLASH_SECONDS = 1.5
 REMOTE_FLASH_SECONDS = 3.0
+PREVIEW_DELAY_SECONDS = 0.4
+SETTINGS_CHECK_SECONDS = 5.0
 REMOTE_GUIDE_URL = "https://github.com/AxD99999/Peekaboo/blob/main/docs/remote-setup.md"
 REMOTE_LABEL = "Remote access (Claude in the cloud)"
-LOOK_NOTES_LABEL = "Notify me when Claude looks"
 TOOLTIP_MAX = 127  # Windows cuts tray tooltips at 127 characters
 NOTIFY_MAX = 250  # Windows notifications take at most 255 characters
 
 NO_ADDRESS_HELP = (
     "There's no internet address for peekaboo yet. Set up Tailscale Funnel first: "
-    "click Remote setup guide in the peekaboo menu."
+    "click Remote options, then Remote setup guide, in the peekaboo menu."
 )
 
 
@@ -154,7 +155,15 @@ def tooltip_text(paused: bool, hotkey: str, remote_on: bool) -> str:
 
 class TrayApp:
     def __init__(self) -> None:
-        self.settings = st.load_settings()
+        self._settings_were_damaged = False
+        try:
+            self.settings = st.load_settings_strict()
+        except st.SettingsUnreadable:
+            # The hidden apps are lost, so share nothing until the person has looked.
+            self._settings_were_damaged = True
+            self.settings = {**st.load_settings(), "paused": True, "welcomed": True}
+            st.save_settings(self.settings)
+            st.log("settings.json couldn't be read: started paused with fresh settings")
         self._lock = threading.RLock()
         self._dialog_lock = threading.Lock()
         self._allow_lock = threading.Lock()  # one Allow window at a time
@@ -206,25 +215,19 @@ class TrayApp:
                 self.on_toggle,
                 default=True,  # also what a left click on the icon does
             ),
-            item(lambda _: f"Pause shortcut: {hotkeys.pretty(self.settings['hotkey'])}",
-                 lambda *_: None, enabled=False),
-            item("Change shortcut…", self.on_change_shortcut),
-            item("Hidden apps…", self.on_hidden_apps),
-            pystray.Menu.SEPARATOR,
-            item("Connect to Claude again", self.on_reconnect),
-            item("Open peekaboo folder", self.on_open_folder),
-            item(f"peekaboo {__version__}", lambda *_: None, enabled=False),
-            item("Check for updates…", self.on_check_updates),
+            item("What Claude sees…", self.on_preview),
+            item("Recent looks…", self.on_recent_looks),
+            item("Settings…", self.on_settings),
             pystray.Menu.SEPARATOR,
             item(REMOTE_LABEL, self.on_toggle_remote, checked=lambda _: self.remote_on()),
-            item("Copy connector address", self.on_copy_address),
-            item("Connect Claude…", self.on_connect_claude, enabled=lambda _: self.remote_on()),
-            item("Remote looks…", self.on_remote_looks),
-            item(LOOK_NOTES_LABEL, self.on_toggle_look_notes,
-                 checked=lambda _: self.settings["remote_notify_looks"]),
-            item("Disconnect all remote Claude sessions", self.on_disconnect_all),
-            item("Remote setup guide", self.on_remote_guide),
+            item("Remote options", pystray.Menu(
+                item("Connect Claude…", self.on_connect_claude, enabled=lambda _: self.remote_on()),
+                item("Copy connector address", self.on_copy_address),
+                item("Disconnect all remote Claude sessions", self.on_disconnect_all),
+                item("Remote setup guide", self.on_remote_guide),
+            )),
             pystray.Menu.SEPARATOR,
+            item("Check for updates…", self.on_check_updates),
             item("Quit peekaboo", self.on_quit),
         )
 
@@ -254,14 +257,34 @@ class TrayApp:
 
     # ----- settings -----
 
-    def _save(self) -> None:
+    def _change(self, **changes) -> None:
+        """Change some settings, keeping whatever else is in the file (it may have been
+        edited by hand). If the file can't be read, what we already know is kept."""
         with self._lock:
-            st.save_settings(self.settings)
+            try:
+                latest = st.load_settings_strict()
+            except st.SettingsUnreadable:
+                latest = dict(self.settings)
+            latest.update(changes)
+            st.save_settings(latest)
+            self.settings = latest
+
+    def _pick_up_edits(self) -> None:
+        with self._lock:
+            try:
+                latest = st.load_settings_strict()
+            except st.SettingsUnreadable:
+                return
+            changed = latest != self.settings
+            new_shortcut = latest["hotkey"] != self.settings["hotkey"]
+            self.settings = latest
+        if changed:
+            self._refresh()
+        if new_shortcut and not self._dialog_lock.locked():
+            self.start_hotkey()
 
     def set_paused(self, paused: bool, announce: bool = True) -> None:
-        with self._lock:
-            self.settings["paused"] = paused
-            self._save()
+        self._change(paused=paused)
         self._refresh()
         st.log("paused" if paused else "resumed")
         if announce:
@@ -278,8 +301,7 @@ class TrayApp:
         try:
             combo = hotkeys.to_pynput(self.settings["hotkey"])
         except hotkeys.HotkeyError:
-            self.settings["hotkey"] = st.DEFAULT_HOTKEY
-            self._save()
+            self._change(hotkey=st.DEFAULT_HOTKEY)
             combo = hotkeys.to_pynput(st.DEFAULT_HOTKEY)
         try:
             self._hotkey_listener = keyboard.GlobalHotKeys({combo: self.on_hotkey})
@@ -327,44 +349,81 @@ class TrayApp:
 
         threading.Thread(target=run, daemon=True).start()
 
-    def on_change_shortcut(self, *_args) -> None:
+    def on_settings(self, *_args) -> None:
         def work():
-            self.stop_hotkey()  # so pressing the old shortcut while choosing doesn't pause
+            while True:
+                answer = dialogs.edit_settings(dict(self.settings), __version__)
+                if answer is None:
+                    return
+                changes, then = answer
+                self._change(**changes)
+                st.log(f"settings saved: {changes}")
+                self._refresh()
+                if then == "hidden_apps":
+                    self._edit_hidden_apps()
+                elif then == "shortcut":
+                    self._edit_shortcut()
+                else:
+                    if then == "reconnect":
+                        self._reconnect()
+                    elif then == "folder":
+                        self.on_open_folder()
+                    return
+
+        self._in_dialog(work)
+
+    def _edit_shortcut(self) -> None:
+        self.stop_hotkey()  # so pressing the old shortcut while choosing doesn't pause
+        try:
+            chosen = dialogs.ask_shortcut(self.settings["hotkey"])
+            if chosen and chosen != self.settings["hotkey"]:
+                self._change(hotkey=chosen)
+                self._refresh()
+                self.notify(f"New pause shortcut: {hotkeys.pretty(chosen)}")
+                st.log(f"shortcut changed to {chosen}")
+        finally:
+            self.start_hotkey()
+
+    def _edit_hidden_apps(self) -> None:
+        chosen = dialogs.edit_hidden_apps(self.settings["hidden_apps"], winapi.list_open_apps())
+        if chosen is not None:
+            self._change(hidden_apps=chosen)
+            st.log(f"hidden apps: {chosen}")
+
+    def _reconnect(self) -> None:
+        notes = claude_setup.register()
+        ok = [n.split(":")[0] for n in notes if ": connected" in n]
+        if ok:
+            self.notify("Connected to " + " and ".join(ok) + ". Fully quit Claude and open it again.")
+        else:
+            self.notify("Couldn't connect to Claude. Details are in peekaboo.log.")
+
+    def on_preview(self, *_args) -> None:
+        """Show what a look would send right now. Works while paused: nothing is sent."""
+        def work():
+            from . import mcp_server
+
+            time.sleep(PREVIEW_DELAY_SECONDS)  # let the menu close first
             try:
-                chosen = dialogs.ask_shortcut(self.settings["hotkey"])
-                if chosen and chosen != self.settings["hotkey"]:
-                    self.settings["hotkey"] = chosen
-                    self._save()
-                    self._refresh()
-                    self.notify(f"New pause shortcut: {hotkeys.pretty(chosen)}")
-                    st.log(f"shortcut changed to {chosen}")
-            finally:
-                self.start_hotkey()
+                look = capture.take(capture.Want(), self.settings)
+                parts = mcp_server.look_parts(look, self.settings)
+            except capture.LookError as exc:
+                self.notify(str(exc))
+                return
+            heading = "This is what Claude gets when it looks. This preview wasn't sent or saved."
+            if self.settings["paused"]:
+                heading += " Sharing is paused, so right now Claude gets nothing."
+            dialogs.show_preview(parts, heading)
 
         self._in_dialog(work)
 
-    def on_hidden_apps(self, *_args) -> None:
+    def on_recent_looks(self, *_args) -> None:
         def work():
-            chosen = dialogs.edit_hidden_apps(self.settings["hidden_apps"], winapi.list_open_apps())
-            if chosen is not None:
-                self.settings["hidden_apps"] = chosen
-                self._save()
-                st.log(f"hidden apps: {chosen}")
+            guard = _optional("remote_guard")
+            remote = guard.recent_remote_looks() if guard is not None else []
+            dialogs.show_looks(st.recent_looks() + remote)
 
         self._in_dialog(work)
-
-    def on_reconnect(self, *_args) -> None:
-        def work():
-            notes = claude_setup.register()
-            ok = [n.split(":")[0] for n in notes if ": connected" in n]
-            if ok:
-                self.notify(
-                    "Connected to " + " and ".join(ok) + ". Fully quit Claude and open it again."
-                )
-            else:
-                self.notify("Couldn't connect to Claude. Details are in peekaboo.log.")
-
-        threading.Thread(target=work, daemon=True).start()
 
     def on_open_folder(self, *_args) -> None:
         try:
@@ -457,9 +516,7 @@ class TrayApp:
                 return
 
     def _set_remote_enabled(self, on: bool) -> None:
-        with self._lock:
-            self.settings["remote_enabled"] = on
-            self._save()
+        self._change(remote_enabled=on)
 
     def _start_server(self, public_url: str):
         remote_server = _optional("remote_server")
@@ -613,14 +670,6 @@ class TrayApp:
 
         self._in_dialog(work)
 
-    def on_remote_looks(self, *_args) -> None:
-        def work():
-            guard = _optional("remote_guard")
-            looks = guard.recent_remote_looks() if guard is not None else []
-            dialogs.show_remote_looks(looks)
-
-        self._in_dialog(work)
-
     def on_disconnect_all(self, *_args) -> None:
         def work():
             server = self._server
@@ -658,25 +707,10 @@ class TrayApp:
         """Called from the web server's thread after each remote look."""
         self._remote_flash_until = time.time() + REMOTE_FLASH_SECONDS
         self._refresh()
-        # The look is already in peekaboo.log and the Remote looks list (remote_guard
+        # The look is already in peekaboo.log and the Recent looks list (remote_guard
         # records it before calling this), so turning the message off loses no record.
         if self.settings["remote_notify_looks"]:
             self.notify("Claude looked at your screen remotely.")
-
-    def on_toggle_look_notes(self, *_args) -> None:
-        with self._lock:
-            on = not self.settings["remote_notify_looks"]
-            self.settings["remote_notify_looks"] = on
-            self._save()
-        st.log(f"look notifications {'on' if on else 'off'}")
-        self._refresh()
-        if on:
-            self.notify("peekaboo will tell you each time Claude looks at your screen remotely.")
-        else:
-            self.notify(
-                "No more messages when Claude looks. The icon still blinks red, and every "
-                "look is listed under Remote looks."
-            )
 
     # ----- updates -----
 
@@ -762,6 +796,7 @@ class TrayApp:
 
     def _loop(self) -> None:
         next_beat = 0.0
+        next_check = time.time() + SETTINGS_CHECK_SECONDS
         while not self._stop.is_set():
             now = time.time()
             if now >= next_beat:
@@ -770,6 +805,12 @@ class TrayApp:
                 except OSError as exc:
                     st.log(f"heartbeat failed: {exc!r}")
                 next_beat = now + st.HEARTBEAT_INTERVAL_SECONDS
+            if now >= next_check:
+                next_check = now + SETTINGS_CHECK_SECONDS
+                try:
+                    self._pick_up_edits()
+                except Exception as exc:
+                    st.log(f"settings check failed: {exc!r}")
             seen = st.last_capture_time()
             if seen > self._last_capture:
                 self._last_capture = seen
@@ -784,9 +825,13 @@ class TrayApp:
         st.write_heartbeat()
         threading.Thread(target=self._loop, daemon=True).start()
         self.start_hotkey()
+        if self._settings_were_damaged:
+            self.notify(
+                "peekaboo's settings were damaged and had to be reset, so sharing is paused. "
+                "Check your hidden apps in Settings, then resume."
+            )
         if not self.settings["welcomed"]:
-            self.settings["welcomed"] = True
-            self._save()
+            self._change(welcomed=True)
             self.notify(
                 "peekaboo is on. Claude can look at your screen when you ask. "
                 f"Press {hotkeys.pretty(self.settings['hotkey'])} to pause."

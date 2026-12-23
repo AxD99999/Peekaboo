@@ -67,3 +67,13 @@ def test_look_notifications_on_by_default_and_remembered():
     s["remote_notify_looks"] = False
     st.save_settings(s)
     assert st.load_settings()["remote_notify_looks"] is False
+
+
+def test_old_default_picture_size_is_raised(peekaboo_home):
+    path = st.data_dir() / "settings.json"
+    path.write_text(json.dumps({"max_image_side": 1568}), encoding="utf-8")
+    assert st.load_settings()["max_image_side"] == 2576
+    path.write_text(json.dumps({"max_image_side": 1200}), encoding="utf-8")
+    assert st.load_settings()["max_image_side"] == 1200
+    st.save_settings({**st.load_settings(), "max_image_side": 1568})  # chosen on purpose now
+    assert st.load_settings()["max_image_side"] == 1568
